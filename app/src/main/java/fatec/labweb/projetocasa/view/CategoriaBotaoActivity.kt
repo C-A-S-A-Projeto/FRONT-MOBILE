@@ -29,6 +29,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.bumptech.glide.Glide
 import com.bumptech.glide.load.engine.DiskCacheStrategy
+import com.bumptech.glide.signature.ObjectKey
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.textfield.TextInputEditText
 import com.google.firebase.auth.FirebaseAuth
@@ -48,6 +49,7 @@ import fatec.labweb.projetocasa.service.DispositivoService
 import fatec.labweb.projetocasa.service.Esp32TriggerService
 import fatec.labweb.projetocasa.util.AudioDspHelper
 import fatec.labweb.projetocasa.util.AudioPredefinidoHelper
+import fatec.labweb.projetocasa.util.DeviceUiAnimator
 import fatec.labweb.projetocasa.util.MidiaLocalHelper
 import fatec.labweb.projetocasa.viewmodel.CategoriaViewModel
 import kotlinx.coroutines.launch
@@ -114,52 +116,52 @@ open class CategoriaBotaoActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
     private var botaoIdFotoCamera: String = ""
     private var modalEdicaoBotaoAtivo: ModalEdicaoBotao? = null
 
-    // 1. Seletor de Imagem da Galeria (MIME type "image/*") com Cópia Física Permanente e Preview Instantâneo
+    private fun aplicarImagemRecortada240(arquivo240: File) {
+        val uri240 = Uri.fromFile(arquivo240)
+        uriImagemSelecionada = uri240
+        desenhoSelecionado = null
+        imgPreviewModalAtivo?.let { imgView ->
+            imgView.clearColorFilter()
+            imgView.imageTintList = null
+            imgView.visibility = View.VISIBLE
+            Glide.with(this)
+                .load(arquivo240)
+                .signature(ObjectKey("${arquivo240.absolutePath}_${arquivo240.lastModified()}"))
+                .diskCacheStrategy(DiskCacheStrategy.NONE)
+                .skipMemoryCache(true)
+                .centerCrop()
+                .placeholder(R.drawable.ic_default_button)
+                .error(R.drawable.ic_default_button)
+                .into(imgView)
+        }
+        modalEdicaoBotaoAtivo?.definirImagemPreview(uri240, arquivo240)
+        Toast.makeText(this, "Foto ajustada para 240x240 com sucesso!", Toast.LENGTH_SHORT).show()
+    }
+
+    // 1. Seletor de Imagem da Galeria com Editor de Recorte 1:1 (240x240)
     private val pickImageLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) {
-            uriImagemSelecionada = uri
-            desenhoSelecionado = null
-            imgPreviewModalAtivo?.let { imgView ->
-                imgView.clearColorFilter()
-                imgView.imageTintList = null
-                imgView.visibility = View.VISIBLE
-                imgView.setImageURI(uri)
-                Glide.with(this)
-                    .load(uri)
-                    .diskCacheStrategy(DiskCacheStrategy.NONE)
-                    .skipMemoryCache(true)
-                    .centerCrop()
-                    .placeholder(R.drawable.ic_default_button)
-                    .error(R.drawable.ic_default_button)
-                    .into(imgView)
-            }
-            modalEdicaoBotaoAtivo?.definirImagemPreview(uri)
-            Toast.makeText(this, "Foto selecionada da galeria", Toast.LENGTH_SHORT).show()
+            ModalRecorteAvatar(
+                activity = this,
+                salvarComoAvatar = false,
+                instrucao = "Enquadre a área quadrada (1:1) que será exibida no dispositivo (240x240)."
+            ) { arquivo240, _ ->
+                aplicarImagemRecortada240(arquivo240)
+            }.abrirComUri(uri)
         }
     }
 
-    // 2. Captura Nativa de Foto com a Câmera (TakePicture com FileProvider vinculado a botoes_imagens)
+    // 2. Captura Nativa de Foto com a Câmera com Editor de Recorte 1:1 (240x240)
     private val takePictureLauncher = registerForActivityResult(ActivityResultContracts.TakePicture()) { sucesso: Boolean ->
         if (sucesso && cameraImageFile != null && cameraImageFile!!.exists()) {
-            val uri = cameraImageUri ?: Uri.fromFile(cameraImageFile!!)
             val file = cameraImageFile!!
-            uriImagemSelecionada = uri
-            desenhoSelecionado = null
-            imgPreviewModalAtivo?.let { imgView ->
-                imgView.clearColorFilter()
-                imgView.imageTintList = null
-                imgView.visibility = View.VISIBLE
-                Glide.with(this)
-                    .load(file)
-                    .diskCacheStrategy(DiskCacheStrategy.NONE)
-                    .skipMemoryCache(true)
-                    .centerCrop()
-                    .placeholder(R.drawable.ic_default_button)
-                    .error(R.drawable.ic_default_button)
-                    .into(imgView)
-            }
-            modalEdicaoBotaoAtivo?.definirImagemPreview(uri, file)
-            Toast.makeText(this, "Foto da câmera capturada com sucesso!", Toast.LENGTH_SHORT).show()
+            ModalRecorteAvatar(
+                activity = this,
+                salvarComoAvatar = false,
+                instrucao = "Enquadre a área quadrada (1:1) que será exibida no dispositivo (240x240)."
+            ) { arquivo240, _ ->
+                aplicarImagemRecortada240(arquivo240)
+            }.abrirComArquivo(file)
         }
     }
 
@@ -290,17 +292,22 @@ open class CategoriaBotaoActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
 
     fun atualizarVisibilidadeBotaoAdicionar() {
         val total = if (::adapter.isInitialized) adapter.obterLista().size else 0
-        findViewById<View>(R.id.btnAdicionarBotao)?.visibility =
-            if (total >= CategoriaRepository.MAX_BOTOES_POR_CATEGORIA) View.GONE else View.VISIBLE
+        val btnAdicionar = findViewById<View>(R.id.btnAdicionarBotao)
+        val mostrarAdicionar = total < CategoriaRepository.MAX_BOTOES_POR_CATEGORIA
+        btnAdicionar?.visibility = if (mostrarAdicionar) View.VISIBLE else View.GONE
 
-        val cardAviso = findViewById<View>(R.id.cardAvisoPendenciaBotoes)
+        val cardAviso = findViewById<com.google.android.material.card.MaterialCardView>(R.id.cardAvisoPendenciaBotoes)
         val txtAviso = findViewById<TextView>(R.id.txtAvisoPendenciaBotoes)
         val msgPendencia = CategoriaRepository.gerarMensagemPendenciaAcoes(total)
         if (msgPendencia != null) {
             txtAviso?.text = msgPendencia
             cardAviso?.visibility = View.VISIBLE
+            DeviceUiAnimator.animarAlertaPendencia(cardAviso)
+            if (mostrarAdicionar) DeviceUiAnimator.animarBotaoDestaque(btnAdicionar)
         } else {
             cardAviso?.visibility = View.GONE
+            DeviceUiAnimator.pararAnimacaoAlerta(cardAviso)
+            DeviceUiAnimator.pararAnimacaoBotao(btnAdicionar)
         }
     }
 
@@ -336,11 +343,7 @@ open class CategoriaBotaoActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
                 tocarAudioItem(item)
             },
             onEditarClick = { item ->
-                if (item.isPredefined || (!item.isCustom && CategoriaRepository.isAcaoPredefinida(item))) {
-                    Toast.makeText(this, CategoriaRepository.MSG_ACAO_PREDEFINIDA_IMUTAVEL, Toast.LENGTH_LONG).show()
-                } else {
-                    mostrarModalEditarBotao(item)
-                }
+                mostrarModalEditarBotao(item)
             },
             onExcluirClick = { item ->
                 excluirBotaoImediatamente(item)
@@ -721,10 +724,6 @@ open class CategoriaBotaoActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
     // ==========================================
 
     private fun mostrarModalEditarBotao(item: CategoriaItem) {
-        if (item.isPredefined || (!item.isCustom && CategoriaRepository.isAcaoPredefinida(item))) {
-            Toast.makeText(this, CategoriaRepository.MSG_ACAO_PREDEFINIDA_IMUTAVEL, Toast.LENGTH_LONG).show()
-            return
-        }
         val modal = ModalEdicaoBotao(
             activity = this,
             onAbrirGaleria = { pickImageLauncher.launch("image/*") },
@@ -770,7 +769,6 @@ open class CategoriaBotaoActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
         atualizarVisibilidadeBotaoAdicionar()
 
         viewModel.removerBotao(currentUserId, categoriaId, item.id)
-        firestore.collection("categoria_botao").document(item.id).delete()
 
         Toast.makeText(this, "Botão \"${item.rotulo}\" excluído.", Toast.LENGTH_SHORT).show()
 

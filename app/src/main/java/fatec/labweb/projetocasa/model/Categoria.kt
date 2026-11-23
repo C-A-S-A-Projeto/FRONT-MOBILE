@@ -14,8 +14,14 @@ data class CategoriaItem(
     var significado: String = "",
     var imagem_id: String? = null,
     var imagem: String? = null,
+    var imagem_sha: String? = null,
+    var imagem_arquivo: String? = null,
+    var imagem_blocos: Int? = null,
     var audio_id: String? = null,
     var audio: String? = null,
+    var audio_sha: String? = null,
+    var audio_arquivo: String? = null,
+    var audio_blocos: Int? = null,
     var tipo_audio: String? = null,
     var ordem: Int = 0,
     @get:Exclude var defaultGender: GeneroAudio = GeneroAudio.FEMALE,
@@ -65,7 +71,6 @@ data class CategoriaItem(
         set(value) {
             imageUrl = value
             imagem = value
-            imagem_id = value
         }
 
     @get:Exclude
@@ -74,7 +79,6 @@ data class CategoriaItem(
         set(value) {
             audioUrl = value
             audio = value
-            audio_id = value
         }
 }
 
@@ -87,8 +91,14 @@ data class Categoria(
     var ordem: Int = 0,
     var imagem_id: String? = null,
     var imagem: String? = null,
+    var imagem_sha: String? = null,
+    var imagem_arquivo: String? = null,
+    var imagem_blocos: Int? = null,
     var audio_id: String? = null,
     var audio: String? = null,
+    var audio_sha: String? = null,
+    var audio_arquivo: String? = null,
+    var audio_blocos: Int? = null,
     var tipo_audio: String? = null,
     var emoji: String? = null,
     val botoes: MutableList<CategoriaItem> = mutableListOf(),

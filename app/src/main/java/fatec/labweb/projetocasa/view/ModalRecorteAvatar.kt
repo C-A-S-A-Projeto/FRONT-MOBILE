@@ -4,7 +4,10 @@ import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
 import android.util.TypedValue
 import android.view.Gravity
 import android.widget.LinearLayout
@@ -13,15 +16,19 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.card.MaterialCardView
 import fatec.labweb.projetocasa.R
+import fatec.labweb.projetocasa.util.DeviceUiAnimator
 import fatec.labweb.projetocasa.util.MidiaLocalHelper
 import java.io.File
 
 /**
- * Modal de Recorte de Foto de Perfil estilo WhatsApp (Pinch-to-Zoom, Pan e Output 240x240px).
+ * Modal de Recorte Interativo (Pinch-to-Zoom, Pan, Rotação 90° e Output exato 240x240px 1:1).
  */
 class ModalRecorteAvatar(
     private val activity: Activity,
+    private val salvarComoAvatar: Boolean = true,
+    private val instrucao: String = "Use dois dedos para dar zoom ou arraste para enquadrar seu perfil.",
     private val onRecorteConfirmado: (arquivoFinal240: File, bitmapFinal: Bitmap) -> Unit
 ) {
 
@@ -51,11 +58,21 @@ class ModalRecorteAvatar(
         val density = activity.resources.displayMetrics.density
         fun dp(value: Int): Int = (value * density).toInt()
 
+        val cardContainer = MaterialCardView(activity).apply {
+            radius = dp(22).toFloat()
+            cardElevation = dp(14).toFloat()
+            useCompatPadding = true
+            setCardBackgroundColor(Color.parseColor("#111827"))
+            strokeColor = Color.parseColor("#374151")
+            strokeWidth = dp(1)
+        }
+
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#111827"))
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
+        cardContainer.addView(root)
 
         val tvTitulo = TextView(activity).apply {
             text = "Ajustar e Recortar Foto (240x240)"
@@ -67,7 +84,7 @@ class ModalRecorteAvatar(
         root.addView(tvTitulo)
 
         val tvInstrucao = TextView(activity).apply {
-            text = "Use dois dedos para dar zoom ou arraste para enquadrar seu perfil."
+            text = instrucao
             setTextColor(Color.parseColor("#9CA3AF"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             gravity = Gravity.CENTER
@@ -141,13 +158,15 @@ class ModalRecorteAvatar(
         }
 
         val dialog = AlertDialog.Builder(activity)
-            .setView(root)
+            .setView(cardContainer)
             .setCancelable(false)
             .create()
+        DeviceUiAnimator.estilizarModalDialog(dialog)
 
         val btnCancelar = MaterialButton(activity).apply {
             text = "Cancelar"
             isAllCaps = false
+            cornerRadius = dp(10)
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#374151"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -161,13 +180,18 @@ class ModalRecorteAvatar(
         val btnConfirmar = MaterialButton(activity).apply {
             text = "Salvar (240x240)"
             isAllCaps = false
+            cornerRadius = dp(10)
             setTextColor(Color.WHITE)
             setBackgroundColor(activity.getColor(R.color.brand_primary))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener {
                 val bitmap240 = cropView.gerarBitmapRecortado240x240()
                 if (bitmap240 != null) {
-                    val arquivoSalvo = MidiaLocalHelper.salvarAvatarRecortado240(activity, bitmap240)
+                    val arquivoSalvo = if (salvarComoAvatar) {
+                        MidiaLocalHelper.salvarAvatarRecortado240(activity, bitmap240)
+                    } else {
+                        MidiaLocalHelper.salvarImagemRecortada240(activity, bitmap240)
+                    }
                     if (arquivoSalvo != null && arquivoSalvo.exists()) {
                         dialog.dismiss()
                         onRecorteConfirmado(arquivoSalvo, bitmap240)
@@ -202,9 +226,10 @@ class ModalRecorteAvatar(
                 inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            activity.contentResolver.openInputStream(uri)?.use {
+            val bmp = activity.contentResolver.openInputStream(uri)?.use {
                 BitmapFactory.decodeStream(it, null, decodeOpts)
-            }
+            } ?: return null
+            corrigirOrientacaoExifUri(bmp, uri)
         } catch (e: Exception) {
             e.printStackTrace()
             null
@@ -224,10 +249,52 @@ class ModalRecorteAvatar(
                 inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
+            val bmp = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return null
+            corrigirOrientacaoExifArquivo(bmp, file)
         } catch (e: Exception) {
             e.printStackTrace()
             null
         }
+    }
+
+    private fun corrigirOrientacaoExifUri(bitmap: Bitmap, uri: Uri): Bitmap {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return bitmap
+        return try {
+            val orientation = activity.contentResolver.openInputStream(uri)?.use { stream ->
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            } ?: ExifInterface.ORIENTATION_NORMAL
+            aplicarRotacaoExif(bitmap, orientation)
+        } catch (_: Exception) {
+            bitmap
+        }
+    }
+
+    private fun corrigirOrientacaoExifArquivo(bitmap: Bitmap, file: File): Bitmap {
+        return try {
+            val orientation = ExifInterface(file.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+            aplicarRotacaoExif(bitmap, orientation)
+        } catch (_: Exception) {
+            bitmap
+        }
+    }
+
+    private fun aplicarRotacaoExif(bitmap: Bitmap, orientation: Int): Bitmap {
+        val graus = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        if (graus == 0f) return bitmap
+        val matrix = Matrix().apply { postRotate(graus) }
+        val rotacionado = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (rotacionado !== bitmap) bitmap.recycle()
+        return rotacionado
     }
 }

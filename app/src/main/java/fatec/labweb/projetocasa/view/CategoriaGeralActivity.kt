@@ -54,6 +54,7 @@ import fatec.labweb.projetocasa.repository.CategoriaRepository
 import fatec.labweb.projetocasa.service.DevHardwareSyncService
 import fatec.labweb.projetocasa.service.DispositivoService
 import fatec.labweb.projetocasa.service.Esp32TriggerService
+import fatec.labweb.projetocasa.util.DeviceUiAnimator
 import fatec.labweb.projetocasa.util.MidiaLocalHelper
 import fatec.labweb.projetocasa.util.SoundManager
 import fatec.labweb.projetocasa.viewmodel.CategoriaViewModel
@@ -157,52 +158,52 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
     private val currentUserId: String
         get() = FirebaseAuth.getInstance().currentUser?.uid ?: "usuario_local"
 
-    // 1. Seletor Nativo de Imagem da Galeria com Preview Instantâneo antes do upload
+    private fun aplicarImagemRecortada240(arquivo240: File) {
+        val uri240 = Uri.fromFile(arquivo240)
+        uriImagemSelecionada = uri240
+        desenhoSelecionado = null
+        ivPreviewModalAtivo?.let { imgView ->
+            imgView.clearColorFilter()
+            imgView.imageTintList = null
+            imgView.visibility = View.VISIBLE
+            Glide.with(this)
+                .load(arquivo240)
+                .signature(ObjectKey("${arquivo240.absolutePath}_${arquivo240.lastModified()}"))
+                .diskCacheStrategy(DiskCacheStrategy.NONE)
+                .skipMemoryCache(true)
+                .centerCrop()
+                .placeholder(R.drawable.ic_default_button)
+                .error(R.drawable.ic_default_button)
+                .into(imgView)
+        }
+        modalEdicaoBotaoAtivo?.definirImagemPreview(uri240, arquivo240)
+        Toast.makeText(this, "Imagem ajustada para 240x240 com sucesso!", Toast.LENGTH_SHORT).show()
+    }
+
+    // 1. Seletor Nativo de Imagem da Galeria com Editor de Recorte 1:1 (240x240)
     private val pickImageLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) {
-            uriImagemSelecionada = uri
-            desenhoSelecionado = null
-            ivPreviewModalAtivo?.let { imgView ->
-                imgView.clearColorFilter()
-                imgView.imageTintList = null
-                imgView.visibility = View.VISIBLE
-                imgView.setImageURI(uri) // Preview instantâneo nativo
-                Glide.with(this)
-                    .load(uri)
-                    .diskCacheStrategy(DiskCacheStrategy.NONE)
-                    .skipMemoryCache(true)
-                    .centerCrop()
-                    .placeholder(R.drawable.ic_default_button)
-                    .error(R.drawable.ic_default_button)
-                    .into(imgView)
-            }
-            modalEdicaoBotaoAtivo?.definirImagemPreview(uri)
-            Toast.makeText(this, "Imagem selecionada com sucesso", Toast.LENGTH_SHORT).show()
+            ModalRecorteAvatar(
+                activity = this,
+                salvarComoAvatar = false,
+                instrucao = "Enquadre a área quadrada (1:1) que será exibida no dispositivo (240x240)."
+            ) { arquivo240, _ ->
+                aplicarImagemRecortada240(arquivo240)
+            }.abrirComUri(uri)
         }
     }
 
-    // 2. Captura Nativa de Foto com a Câmera (TakePicture com FileProvider vinculado a botoes_imagens)
+    // 2. Captura Nativa de Foto com a Câmera com Editor de Recorte 1:1 (240x240)
     private val takePictureLauncher = registerForActivityResult(ActivityResultContracts.TakePicture()) { sucesso: Boolean ->
         if (sucesso && cameraImageFile != null && cameraImageFile!!.exists()) {
-            val uri = cameraImageUri ?: Uri.fromFile(cameraImageFile!!)
             val file = cameraImageFile!!
-            uriImagemSelecionada = uri
-            desenhoSelecionado = null
-            ivPreviewModalAtivo?.let { imgView ->
-                imgView.clearColorFilter()
-                imgView.imageTintList = null
-                imgView.visibility = View.VISIBLE
-                Glide.with(this)
-                    .load(file)
-                    .diskCacheStrategy(DiskCacheStrategy.NONE)
-                    .skipMemoryCache(true)
-                    .centerCrop()
-                    .placeholder(R.drawable.ic_default_button)
-                    .error(R.drawable.ic_default_button)
-                    .into(imgView)
-            }
-            modalEdicaoBotaoAtivo?.definirImagemPreview(uri, file)
-            Toast.makeText(this, "Foto da câmera capturada e salva com sucesso!", Toast.LENGTH_SHORT).show()
+            ModalRecorteAvatar(
+                activity = this,
+                salvarComoAvatar = false,
+                instrucao = "Enquadre a área quadrada (1:1) que será exibida no dispositivo (240x240)."
+            ) { arquivo240, _ ->
+                aplicarImagemRecortada240(arquivo240)
+            }.abrirComArquivo(file)
         }
     }
 
@@ -398,22 +399,35 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
     fun atualizarVisibilidadeBotoes() {
         val categoriasConsolidadas = obterCategoriasConsolidadas()
         val totalCategorias = categoriasConsolidadas.size
-        findViewById<View>(R.id.btnAdicionarCategoria)?.visibility =
-            if (totalCategorias >= CategoriaRepository.MAX_CATEGORIAS) View.GONE else View.VISIBLE
+        val btnAdicionar = findViewById<View>(R.id.btnAdicionarCategoria)
+        val mostrarAdicionar = totalCategorias < CategoriaRepository.MAX_CATEGORIAS
+        btnAdicionar?.visibility = if (mostrarAdicionar) View.VISIBLE else View.GONE
+        if (mostrarAdicionar) {
+            DeviceUiAnimator.animarBotaoDestaque(btnAdicionar)
+        } else {
+            DeviceUiAnimator.pararAnimacaoBotao(btnAdicionar)
+        }
 
-        val cardAviso = findViewById<View>(R.id.cardAvisoPendenciaCategorias)
+        val cardAviso = findViewById<com.google.android.material.card.MaterialCardView>(R.id.cardAvisoPendenciaCategorias)
         val txtAviso = findViewById<TextView>(R.id.txtAvisoPendenciaCategorias)
         val msgPendencia = CategoriaRepository.gerarMensagemPendenciaGlobal(categoriasConsolidadas)
         if (msgPendencia != null) {
             txtAviso?.text = msgPendencia
             cardAviso?.visibility = View.VISIBLE
+            DeviceUiAnimator.animarAlertaPendencia(cardAviso)
         } else {
             cardAviso?.visibility = View.GONE
+            DeviceUiAnimator.pararAnimacaoAlerta(cardAviso)
         }
 
         val temAlteracoes = temAlteracoesNaoSalvas || temAlteracoesPendentes || msgPendencia != null
-        findViewById<View>(R.id.btnSalvarDispositivo)?.visibility =
-            if (temAlteracoes) View.VISIBLE else View.GONE
+        val btnSalvar = findViewById<View>(R.id.btnSalvarDispositivo)
+        btnSalvar?.visibility = if (temAlteracoes) View.VISIBLE else View.GONE
+        if (temAlteracoes) {
+            DeviceUiAnimator.animarBotaoDestaque(btnSalvar)
+        } else {
+            DeviceUiAnimator.pararAnimacaoBotao(btnSalvar)
+        }
     }
 
     fun salvarListaLocalmente(categoriaId: String, listaBotoes: List<CategoriaItem>) {
@@ -530,40 +544,20 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
                     cat.copy(botoes = cat.botoes.take(5).toMutableList(), ordem = catIdx)
                 }
 
-                // 1. Sincronização oficial de mídias e prancha conforme contrato do ESP32:
-                // subir blocos -> arquivos_midia -> midias -> categorias -> disparar flag no RTDB (/dispositivo/controle/$mac)
-                try {
-                    val mediaSyncService = Esp32MediaSyncService()
-                    mediaSyncService.sincronizarPranchaCompleta(
-                        context = this@CategoriaGeralActivity,
-                        userId = userId,
-                        categorias = categoriasComLocais
-                    )
-                } catch (eMedia: Exception) {
-                    Log.w("CategoriaGeral", "Erro no pipeline de mídia do ESP32: ${eMedia.message}")
+                // 1. Sincronização incremental oficial (SHA-256 + fast-path) conforme contrato ESP32 v2.10.0:
+                // blocos -> arquivos_midia -> midias -> usuarios/{uid}/categorias/{id} -> bump config_versao -> gatilho RTDB único por MAC
+                val mediaSyncService = Esp32MediaSyncService()
+                val resSync = mediaSyncService.sincronizarPranchaCompleta(
+                    context = this@CategoriaGeralActivity,
+                    userId = userId,
+                    categorias = categoriasComLocais,
+                    dispararTrigger = true
+                )
+                if (resSync.isFailure) {
+                    Log.w("CategoriaGeral", "Erro no pipeline de mídia do ESP32: ${resSync.exceptionOrNull()?.message}")
                 }
 
-                // 2. Enviar categorias para as coleções do Firestore (canônica e legada)
-                for (catAtualizada in categoriasComLocais) {
-                    try {
-                        firestore.collection("usuarios").document(userId)
-                            .collection("categorias").document(catAtualizada.id)
-                            .set(catAtualizada)
-                            .await()
-                    } catch (eFs: Exception) {
-                        Log.w("CategoriaGeral", "Salvar em /usuarios/$userId/categorias tolerante: ${eFs.message}")
-                    }
-
-                    try {
-                        firestore.collection("categoria").document(catAtualizada.id)
-                            .set(catAtualizada)
-                            .await()
-                    } catch (eFs: Exception) {
-                        Log.w("CategoriaGeral", "Salvar em /categoria tolerante: ${eFs.message}")
-                    }
-                }
-
-                // 3. Sincronizar com hardware dev em arquivos_esp (foto1..5 e som1..5)
+                // 2. Sincronizar com hardware dev em arquivos_esp (foto1..5 e som1..5) se aplicável
                 val primeiraCat = categoriasComLocais.firstOrNull() ?: CategoriaRepository.getCategoriasPadrao().first()
                 val botoesPrimeira = carregarListaLocalmente(primeiraCat.id).ifEmpty { primeiraCat.botoes }
                 try {
@@ -576,21 +570,7 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
                     Log.w("CategoriaGeral", "Sincronização dev direta tolerante: ${eDev.message}")
                 }
 
-                // 4. Disparar a flag no Realtime Database (/dispositivo/controle/$mac) para todos os aparelhos
-                try {
-                    Esp32TriggerService().dispararFlagParaTodosDispositivos(userId)
-                } catch (eRtdb: Exception) {
-                    Log.w("CategoriaGeral", "Gatilho Realtime DB tolerante: ${eRtdb.message}")
-                }
-
-                // 5. Incrementar config_versao em /dispositivos do Firestore para o hardware
-                try {
-                    dispositivoService.sincronizarDispositivos(userId)
-                } catch (eDisp: Exception) {
-                    Log.w("CategoriaGeral", "Incrementar config_versao tolerante: ${eDisp.message}")
-                }
-
-                // 6. Limpar estado de alterações pendentes, permitindo navegar livremente
+                // 3. Limpar estado de alterações pendentes, permitindo navegar livremente
                 temAlteracoesNaoSalvas = false
                 temAlteracoesPendentes = false
 
@@ -1069,7 +1049,7 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
         val btnGravarAudio = dialogView.findViewById<MaterialButton>(R.id.btnRecordCategoryAudio)
         val btnPararGravacao = dialogView.findViewById<MaterialButton>(R.id.btnStopCategoryAudio)
         val btnPreviaAudio = dialogView.findViewById<MaterialButton>(R.id.btnPreviewCategoryAudio)
-        val txtStatusAudio = dialogView.findViewById<TextView>(R.id.txtCategoryAudioStatus)
+        val txtStatusAudio: TextView? = null
         val progressBarModal = dialogView.findViewById<ProgressBar>(R.id.progressCategoryModal)
         val btnSaveCategory = dialogView.findViewById<MaterialButton>(R.id.btnSaveCategory)
 
@@ -1106,12 +1086,13 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
         spnCategoriaPredefinida?.adapter = adapterPredefinidas
 
         fun obterNomeDigitadoOuPredefinido(): String {
-            val digitado = etCategoryName?.text?.toString()?.trim() ?: ""
-            if (digitado.isNotBlank()) return digitado
             val isPre = toggleModoCategoria?.checkedButtonId == R.id.btnModoCatPredefinida
-            val pos = spnCategoriaPredefinida?.selectedItemPosition ?: 0
-            val pre = if (isPre && pos in disponiveisPredefinidas.indices) disponiveisPredefinidas[pos] else null
-            return pre?.nome ?: ""
+            if (isPre) {
+                val pos = spnCategoriaPredefinida?.selectedItemPosition ?: 0
+                val pre = if (pos in disponiveisPredefinidas.indices) disponiveisPredefinidas[pos] else null
+                return pre?.nome ?: ""
+            }
+            return etCategoryName?.text?.toString()?.trim() ?: ""
         }
 
         fun atualizarStatusAudio() {
@@ -1148,18 +1129,29 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
             }
         }
 
-        // O campo de texto do título da categoria permanece SEMPRE visível e editável!
-        containerCatPersonalizada?.visibility = View.VISIBLE
+        fun atualizarVisibilidadeModoCategoria(isPredefinida: Boolean) {
+            if (isPredefinida) {
+                containerCatPredefinida?.visibility = View.VISIBLE
+                containerCatPersonalizada?.visibility = View.GONE
+                btnDesenhosDrive?.visibility = View.GONE
+                btnDefaultImg?.visibility = View.VISIBLE
+            } else {
+                containerCatPredefinida?.visibility = View.GONE
+                containerCatPersonalizada?.visibility = View.VISIBLE
+                btnDesenhosDrive?.visibility = View.VISIBLE
+                btnDefaultImg?.visibility = View.GONE
+            }
+        }
 
         if (disponiveisPredefinidas.isEmpty()) {
             btnModoCatPredefinida?.isEnabled = false
             toggleModoCategoria?.check(R.id.btnModoCatPersonalizada)
-            containerCatPredefinida?.visibility = View.GONE
+            atualizarVisibilidadeModoCategoria(false)
             etCategoryName?.setText("")
             ivPreview?.setImageResource(R.drawable.ic_default_button)
         } else {
             toggleModoCategoria?.check(R.id.btnModoCatPredefinida)
-            containerCatPredefinida?.visibility = View.VISIBLE
+            atualizarVisibilidadeModoCategoria(true)
             aplicarCategoriaPredefinida(0)
         }
 
@@ -1174,12 +1166,15 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
 
         toggleModoCategoria?.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (isChecked) {
-                containerCatPersonalizada?.visibility = View.VISIBLE
-                if (checkedId == R.id.btnModoCatPredefinida) {
-                    containerCatPredefinida?.visibility = View.VISIBLE
+                val isPre = checkedId == R.id.btnModoCatPredefinida
+                atualizarVisibilidadeModoCategoria(isPre)
+                if (isPre) {
                     aplicarCategoriaPredefinida(spnCategoriaPredefinida?.selectedItemPosition ?: 0)
                 } else {
-                    containerCatPredefinida?.visibility = View.GONE
+                    val nomeAtual = etCategoryName?.text?.toString()?.trim() ?: ""
+                    if (categoriasPredefinidasOficiais.any { it.nome.equals(nomeAtual, ignoreCase = true) }) {
+                        etCategoryName?.setText("")
+                    }
                 }
                 atualizarStatusAudio()
             }
@@ -1225,8 +1220,9 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
         val dialog = AlertDialog.Builder(this)
             .setView(dialogView)
             .create()
+        DeviceUiAnimator.estilizarModalDialog(dialog)
 
-        dialogView.findViewById<View>(R.id.btnVoltarModal)?.setOnClickListener { view ->
+        dialogView.findViewById<View>(R.id.btnCancelCategory)?.setOnClickListener { view ->
             dispararAudioCue(view)
             dialog.dismiss()
         }
@@ -1365,6 +1361,10 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
             val slug = preEscolhida?.id ?: nome.lowercase().replace(" ", "_")
 
             MidiaLocalHelper.salvarGeneroCategoria(this@CategoriaGeralActivity, catId, generoAudioCategoria)
+            getSharedPreferences(CasaApplication.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("categoria_${catId}_modo_predefinido", isPredefinida)
+                .apply()
 
             if (preEscolhida != null && uriImagemSelecionada == null && desenhoSelecionado == null) {
                 MidiaLocalHelper.salvarImagemLocalmente(this@CategoriaGeralActivity, catId, preEscolhida.drawableRes)
@@ -1411,6 +1411,11 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
         }
 
         dialog.setOnDismissListener {
+            uriImagemSelecionada = null
+            uriAudioSelecionado = null
+            arquivoAudioGravado = null
+            desenhoSelecionado = null
+            ivPreviewModalAtivo = null
             liberarGravadorEPrevia()
         }
 
@@ -1445,13 +1450,14 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
         val btnGravarAudio = dialogView.findViewById<MaterialButton>(R.id.btnRecordCategoryAudio)
         val btnPararGravacao = dialogView.findViewById<MaterialButton>(R.id.btnStopCategoryAudio)
         val btnPreviaAudio = dialogView.findViewById<MaterialButton>(R.id.btnPreviewCategoryAudio)
-        val txtStatusAudio = dialogView.findViewById<TextView>(R.id.txtCategoryAudioStatus)
+        val txtStatusAudio: TextView? = null
         val progressBarModal = dialogView.findViewById<ProgressBar>(R.id.progressCategoryModal)
         val btnSaveCategory = dialogView.findViewById<MaterialButton>(R.id.btnSaveCategory)
 
         val toggleGeneroAudio = dialogView.findViewById<MaterialButtonToggleGroup>(R.id.toggleGeneroAudioCategoria)
         var generoAudioCategoria = MidiaLocalHelper.obterGeneroCategoria(this, categoria.id)
         var alterouGeneroOuNomeCategoria = false
+        var restaurouImagemPadraoCategoria = false
         if (generoAudioCategoria == GeneroAudio.MALE) {
             toggleGeneroAudio?.check(R.id.btnCatAudioMasculino)
         } else {
@@ -1488,29 +1494,47 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
         val idxPre = disponiveisPredefinidas.indexOfFirst {
             it.nome.equals(categoria.nome, true) || it.id.equals(categoria.slug, true)
         }
-        // O campo de texto do título da categoria permanece SEMPRE visível e editável!
-        containerCatPersonalizada?.visibility = View.VISIBLE
+        fun atualizarVisibilidadeModoCategoriaEdicao(isPredefinida: Boolean) {
+            if (isPredefinida) {
+                containerCatPredefinida?.visibility = View.VISIBLE
+                containerCatPersonalizada?.visibility = View.GONE
+                btnDesenhosDrive?.visibility = View.GONE
+                btnDefaultImg?.visibility = View.VISIBLE
+            } else {
+                containerCatPredefinida?.visibility = View.GONE
+                containerCatPersonalizada?.visibility = View.VISIBLE
+                btnDesenhosDrive?.visibility = View.VISIBLE
+                btnDefaultImg?.visibility = View.GONE
+            }
+        }
+        val prefsCatModo = getSharedPreferences(CasaApplication.PREFS_NAME, Context.MODE_PRIVATE)
+        val modoPredefinidoSalvo = if (prefsCatModo.contains("categoria_${categoria.id}_modo_predefinido")) {
+            prefsCatModo.getBoolean("categoria_${categoria.id}_modo_predefinido", false)
+        } else {
+            idxPre != -1
+        }
         var inicializandoSpinnerEdicao = true
 
-        if (idxPre != -1 && localExistenteInicial == null) {
+        if (modoPredefinidoSalvo && idxPre != -1) {
             spnCategoriaPredefinida?.setSelection(idxPre)
             toggleModoCategoria?.check(R.id.btnModoCatPredefinida)
-            containerCatPredefinida?.visibility = View.VISIBLE
+            atualizarVisibilidadeModoCategoriaEdicao(true)
         } else {
             if (disponiveisPredefinidas.isEmpty()) {
                 btnModoCatPredefinida?.isEnabled = false
             }
             toggleModoCategoria?.check(R.id.btnModoCatPersonalizada)
-            containerCatPredefinida?.visibility = View.GONE
+            atualizarVisibilidadeModoCategoriaEdicao(false)
         }
 
         fun obterNomeEdicaoAtual(): String {
-            val digitado = etCategoryName?.text?.toString()?.trim() ?: ""
-            if (digitado.isNotBlank()) return digitado
             val isPre = toggleModoCategoria?.checkedButtonId == R.id.btnModoCatPredefinida
-            val pos = spnCategoriaPredefinida?.selectedItemPosition ?: 0
-            val pre = if (isPre && pos in disponiveisPredefinidas.indices) disponiveisPredefinidas[pos] else null
-            return pre?.nome ?: categoria.nome
+            if (isPre) {
+                val pos = spnCategoriaPredefinida?.selectedItemPosition ?: 0
+                val pre = if (pos in disponiveisPredefinidas.indices) disponiveisPredefinidas[pos] else null
+                return pre?.nome ?: categoria.nome
+            }
+            return etCategoryName?.text?.toString()?.trim() ?: ""
         }
 
         fun atualizarStatusAudioEdicao() {
@@ -1562,12 +1586,10 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
 
         toggleModoCategoria?.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (isChecked) {
-                containerCatPersonalizada?.visibility = View.VISIBLE
-                if (checkedId == R.id.btnModoCatPredefinida) {
-                    containerCatPredefinida?.visibility = View.VISIBLE
+                val isPre = checkedId == R.id.btnModoCatPredefinida
+                atualizarVisibilidadeModoCategoriaEdicao(isPre)
+                if (isPre) {
                     aplicarCategoriaPredefinidaEdicao(spnCategoriaPredefinida?.selectedItemPosition ?: 0)
-                } else {
-                    containerCatPredefinida?.visibility = View.GONE
                 }
                 atualizarStatusAudioEdicao()
             }
@@ -1580,13 +1602,9 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
                     alterouGeneroOuNomeCategoria = true
                     if (uriAudioSelecionado == null && (arquivoAudioGravado == null || !arquivoAudioGravado!!.name.endsWith(".wav", true))) {
                         arquivoAudioGravado = null
-                        categoria.audioPath = null
-                        categoria.audioUrl = null
-                        MidiaLocalHelper.limparAudiosAntigos(this, categoria.id)
                     }
                 }
                 generoAudioCategoria = novoGen
-                MidiaLocalHelper.salvarGeneroCategoria(this, categoria.id, generoAudioCategoria)
                 textToSpeech?.let { AudioPredefinidoHelper.aplicarConfiguracaoVoz(it, generoAudioCategoria) }
                 atualizarStatusAudioEdicao()
 
@@ -1653,8 +1671,9 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
         val dialog = AlertDialog.Builder(this)
             .setView(dialogView)
             .create()
+        DeviceUiAnimator.estilizarModalDialog(dialog)
 
-        dialogView.findViewById<View>(R.id.btnVoltarModal)?.setOnClickListener { view ->
+        dialogView.findViewById<View>(R.id.btnCancelCategory)?.setOnClickListener { view ->
             dispararAudioCue(view)
             dialog.dismiss()
         }
@@ -1687,10 +1706,7 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
             val pre = if (isPre && pos in disponiveisPredefinidas.indices) disponiveisPredefinidas[pos] else null
             uriImagemSelecionada = null
             desenhoSelecionado = null
-            categoria.imageUri = null
-            categoria.imageUrl = null
-            categoria.localPath = null
-            MidiaLocalHelper.limparImagemLocal(this, categoria.id)
+            restaurouImagemPadraoCategoria = true
             ivPreview?.clearColorFilter()
             ivPreview?.imageTintList = null
             if (pre != null) {
@@ -1707,7 +1723,8 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
 
         btnGravarAudio?.setOnClickListener {
             dispararAudioCue(it)
-            ModalGravadorAudio(this, categoria.id) { arquivoLocal ->
+            val idTempGravacao = "tmp_${categoria.id}_${System.currentTimeMillis()}"
+            ModalGravadorAudio(this, idTempGravacao) { arquivoLocal ->
                 arquivoAudioGravado = arquivoLocal
                 uriAudioSelecionado = null
                 txtStatusAudio?.text = "Voz gravada no dispositivo (${arquivoLocal.name})"
@@ -1792,7 +1809,22 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
             val corFinal = preEscolhida?.cor ?: categoria.cor
 
             MidiaLocalHelper.salvarGeneroCategoria(this@CategoriaGeralActivity, categoria.id, generoAudioCategoria)
+            getSharedPreferences(CasaApplication.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("categoria_${categoria.id}_modo_predefinido", isPredefinida)
+                .apply()
 
+            if (restaurouImagemPadraoCategoria) {
+                categoria.imageUri = null
+                categoria.imageUrl = null
+                categoria.localPath = null
+                MidiaLocalHelper.limparImagemLocal(this@CategoriaGeralActivity, categoria.id)
+            }
+            if (alterouGeneroOuNomeCategoria && uriAudioSelecionado == null && (arquivoAudioGravado == null || !arquivoAudioGravado!!.name.endsWith(".wav", true))) {
+                categoria.audioPath = null
+                categoria.audioUrl = null
+                MidiaLocalHelper.limparAudiosAntigos(this@CategoriaGeralActivity, categoria.id)
+            }
             if (preEscolhida != null && uriImagemSelecionada == null && desenhoSelecionado == null && MidiaLocalHelper.obterArquivoLocal(this@CategoriaGeralActivity, categoria.id) == null) {
                 MidiaLocalHelper.salvarImagemLocalmente(this@CategoriaGeralActivity, categoria.id, preEscolhida.drawableRes)
             }
@@ -1855,6 +1887,11 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
         }
 
         dialog.setOnDismissListener {
+            uriImagemSelecionada = null
+            uriAudioSelecionado = null
+            arquivoAudioGravado = null
+            desenhoSelecionado = null
+            ivPreviewModalAtivo = null
             liberarGravadorEPrevia()
         }
 
@@ -1947,26 +1984,10 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
 
         // 3. Gravação em nuvem resiliente (Cloud Firestore / Firebase Storage) tolerante a regras v2
         fun salvarNoFirestore(finalImageUrl: String, finalAudioUrl: String) {
-            val updateMap = hashMapOf<String, Any>(
-                "id" to categoriaId,
-                "nome" to nome,
-                "slug" to slug,
-                "cor" to cor,
-                "ordem" to ordem,
-                "owner_uid" to currentUserId,
-                "imageUrl" to finalImageUrl,
-                "imageUri" to finalImageUrl,
-                "localPath" to (localPath ?: ""),
-                "audioUrl" to finalAudioUrl,
-                "audioPath" to finalAudioUrl
-            )
-
-            firestore.collection("categoria").document(categoriaId).set(updateMap)
+            firestore.collection("usuarios").document(currentUserId)
+                .collection("categorias").document(categoriaId)
+                .set(categoriaAtualizada, com.google.firebase.firestore.SetOptions.merge())
                 .addOnSuccessListener {
-                    firestore.collection("usuarios").document(currentUserId)
-                        .collection("categorias").document(categoriaId).set(categoriaAtualizada)
-                        .addOnFailureListener { /* Regras v2 de leitura: tolerante */ }
-
                     // Sincronização automática em Modo Desenvolvedor com ESP32 v8
                     lifecycleScope.launch {
                         try {
@@ -2031,7 +2052,6 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
         MidiaLocalHelper.salvarCategoriasAtivasLocalmente(this, adapter.obterCategorias())
         viewModel.excluirCategoria(currentUserId, categoria.id)
 
-        firestore.collection("categoria").document(categoria.id).delete()
         firestore.collection("usuarios").document(currentUserId)
             .collection("categorias").document(categoria.id)
             .delete()
@@ -2049,10 +2069,6 @@ open class CategoriaGeralActivity : BaseDrawerActivity(), TextToSpeech.OnInitLis
     // ==========================================
 
     fun mostrarModalEditarBotao(item: CategoriaItem?, categoriaId: String = "", categoriaNome: String = "") {
-        if (item != null && (item.isPredefined || (!item.isCustom && CategoriaRepository.isAcaoPredefinida(item)))) {
-            Toast.makeText(this, CategoriaRepository.MSG_ACAO_PREDEFINIDA_IMUTAVEL, Toast.LENGTH_LONG).show()
-            return
-        }
         val catEncontrada = if (categoriaId.isBlank() && item != null) {
             adapter.obterCategorias().find { cat -> cat.botoes.any { it.id == item.id } }
         } else {

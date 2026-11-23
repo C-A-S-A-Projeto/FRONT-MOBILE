@@ -78,17 +78,34 @@ class DispositivoService(
                 return Result.failure(IllegalStateException("Registro de pareamento corrompido no aparelho."))
             }
 
-            // 2. Verifica se o aparelho já pertence a outra conta
+            // 2. Verifica se o aparelho já pertence a outra conta e realiza transferência limpa
             val refDisp = firestore.collection("dispositivos").document(mac)
             val snapDisp = refDisp.get().await()
             if (snapDisp.exists()) {
                 val donoAtual = snapDisp.getString("owner_uid")
-                if (donoAtual != null && donoAtual != userId) {
-                    return Result.failure(IllegalStateException("Este dispositivo já está vinculado a outra conta."))
+                if (!donoAtual.isNullOrBlank() && donoAtual != userId) {
+                    try {
+                        firestore.collection("usuarios").document(donoAtual)
+                            .update(
+                                mapOf(
+                                    "dispositivos" to FieldValue.arrayRemove(mac),
+                                    "dispositivosVinculados" to FieldValue.arrayRemove(mac)
+                                )
+                            )
+                            .await()
+                    } catch (_: Exception) {}
+
+                    try {
+                        firestore.collection("usuarios").document(donoAtual)
+                            .collection("chaves_dispositivos").document(mac)
+                            .delete()
+                            .await()
+                    } catch (_: Exception) {}
                 }
             }
 
-            // 3. Criação ou atualização do vínculo (apenas campos permitidos no contrato B)
+            // 3. Recria dispositivos/{mac} do zero (sem merge) para não herdar lixo da conta anterior
+            // e grava pareado_em (ISO 8601 UTC) exigido pelo handshake do firmware v2.10.0
             val agora = formatoIso.format(Date())
             val nomeFinal = nome.trim().ifBlank { "Dispositivo C.A.S.A." }
             val dadosDisp = hashMapOf<String, Any>(
@@ -98,10 +115,13 @@ class DispositivoService(
                 "modo" to "casa",
                 "volume" to 70,
                 "nome" to nomeFinal,
+                "pareado_em" to agora,
                 "wifi_versao" to if (!redesReservas.isNullOrEmpty()) 1 else 0,
+                "wifi_versao_aplicada" to -1,
                 "wifi_redes" to (redesReservas?.map { it.toMap() } ?: emptyList<Any>())
             )
-            // A chave AES do BLE NUNCA deve ser gravada em dispositivos/{MAC} conforme contrato C.1
+
+            // A chave AES do BLE NUNCA deve ser gravada em dispositivos/{MAC}
             if (!chaveWifi.isNullOrBlank()) {
                 try {
                     firestore.collection("usuarios").document(userId)
@@ -110,16 +130,18 @@ class DispositivoService(
                         .await()
                 } catch (_: Exception) {}
             }
-            refDisp.set(dadosDisp, SetOptions.merge()).await()
+
+            // set(...) SEM SetOptions.merge() garante recriação limpa do documento
+            refDisp.set(dadosDisp).await()
 
             // 4. Remove o código de pareamento já utilizado
             try {
                 refCodigo.delete().await()
             } catch (_: Exception) {}
 
-            // 5. Adiciona MAC à lista de dispositivos vinculados do usuário (cria o documento se não existir)
+            // 5. Adiciona MAC à lista padronizada 'dispositivos' do usuário
             firestore.collection("usuarios").document(userId)
-                .set(mapOf("dispositivosVinculados" to FieldValue.arrayUnion(mac)), SetOptions.merge())
+                .set(mapOf("dispositivos" to FieldValue.arrayUnion(mac)), SetOptions.merge())
                 .await()
 
             // 6. DISPARA a flag no nó do MAC do aparelho no Realtime Database: /dispositivo/controle/{MAC}
@@ -320,19 +342,36 @@ class DispositivoService(
     }
 
     /**
-     * Remove / Desvincula o dispositivo da conta do usuário.
-     * Conforme contrato C.3: "Remoção: apagar dispositivos/{MAC} e então disparar a flag."
+     * Remove / Desvincula o dispositivo da conta do usuário:
+     * 1. Apaga dispositivos/{MAC} no Firestore
+     * 2. Remove MAC de usuarios/{uid}.dispositivos (e dispositivosVinculados legado)
+     * 3. Apaga usuarios/{uid}/chaves_dispositivos/{MAC}
+     * 4. Remove o nó /dispositivo/controle/{MAC} no RTDB
      */
     suspend fun removerDispositivo(mac: String, userId: String): Result<Unit> {
         val macLimpo = mac.trim().uppercase()
         return try {
             firestore.collection("dispositivos").document(macLimpo).delete().await()
             firestore.collection("usuarios").document(userId)
-                .set(mapOf("dispositivosVinculados" to FieldValue.arrayRemove(macLimpo)), SetOptions.merge())
+                .set(
+                    mapOf(
+                        "dispositivos" to FieldValue.arrayRemove(macLimpo),
+                        "dispositivosVinculados" to FieldValue.arrayRemove(macLimpo)
+                    ),
+                    SetOptions.merge()
+                )
                 .await()
 
-            // Dispara a flag após exclusão do documento para que o aparelho se desvincule
-            triggerService.dispararFlagMac(macLimpo)
+            try {
+                firestore.collection("usuarios").document(userId)
+                    .collection("chaves_dispositivos").document(macLimpo)
+                    .delete()
+                    .await()
+            } catch (_: Exception) {}
+
+            try {
+                triggerService.removerNoControleMac(macLimpo)
+            } catch (_: Exception) {}
 
             Result.success(Unit)
         } catch (e: Exception) {
@@ -359,7 +398,6 @@ class DispositivoService(
                 }
                 count++
             }
-            triggerService.dispararFlagParaTodosDispositivos(userId)
             Result.success(count)
         } catch (e: Exception) {
             Result.failure(e)

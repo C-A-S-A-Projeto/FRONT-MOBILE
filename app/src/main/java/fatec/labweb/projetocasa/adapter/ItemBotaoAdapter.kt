@@ -16,6 +16,7 @@ import fatec.labweb.projetocasa.model.CategoriaItem
 import fatec.labweb.projetocasa.model.DesenhoBotao
 import fatec.labweb.projetocasa.model.GeneroAudio
 import fatec.labweb.projetocasa.repository.CategoriaRepository
+import fatec.labweb.projetocasa.util.DeviceUiAnimator
 import fatec.labweb.projetocasa.util.MidiaLocalHelper
 import fatec.labweb.projetocasa.util.SoundManager
 import java.io.File
@@ -212,11 +213,12 @@ class ItemBotaoAdapter(
                 onItemClick(itemExibir)
             }
 
-            // 4. Ícone de editar (lápis):
-            // Se for ação personalizada (!isPredefined): o ícone de lápis DEVE aparecer e funcionar normalmente.
-            // Se for ação pré-definida (isPredefined): oculta apenas o ícone de lápis nesse item específico.
-            btnEditar.visibility = if (isPredefined) View.GONE else View.VISIBLE
-            btnEditar.isEnabled = !isPredefined
+            // 4. Ícone de editar (lápis): sempre visível e habilitado para todas as ações
+            DeviceUiAnimator.aplicarHoverEToqueIcone(btnTocarAudio)
+            DeviceUiAnimator.aplicarHoverEToqueIcone(btnEditar)
+            DeviceUiAnimator.aplicarHoverEToqueIcone(btnExcluir)
+            btnEditar.visibility = View.VISIBLE
+            btnEditar.isEnabled = true
             btnEditar.setOnClickListener { view ->
                 view.isSoundEffectsEnabled = true
                 view.playSoundEffect(SoundEffectConstants.CLICK)

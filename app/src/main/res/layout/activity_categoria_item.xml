@@ -122,13 +122,13 @@
             android:paddingEnd="16dp"
             android:paddingBottom="24dp">
 
-            <!-- 1. Banner com Gradiente e Título -->
+            <!-- 1. Banner com Título -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/cardBannerCategorias"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                app:cardCornerRadius="14dp"
-                app:cardElevation="0dp"
+                app:cardCornerRadius="20dp"
+                app:cardElevation="6dp"
                 app:strokeWidth="0dp">
 
                 <LinearLayout
@@ -171,10 +171,10 @@
                 android:layout_marginTop="12dp"
                 android:visibility="gone"
                 app:cardBackgroundColor="#FEF3C7"
-                app:cardCornerRadius="10dp"
-                app:cardElevation="0dp"
+                app:cardCornerRadius="14dp"
+                app:cardElevation="4dp"
                 app:strokeColor="#F59E0B"
-                app:strokeWidth="1.5dp"
+                app:strokeWidth="2dp"
                 tools:visibility="visible">
 
                 <LinearLayout
@@ -212,8 +212,8 @@
                 android:layout_gravity="center_horizontal"
                 android:layout_marginTop="12dp"
                 app:cardBackgroundColor="#EFF6FF"
-                app:cardCornerRadius="10dp"
-                app:cardElevation="0dp"
+                app:cardCornerRadius="16dp"
+                app:cardElevation="3dp"
                 app:strokeColor="#BFDBFE"
                 app:strokeWidth="1dp">
 
@@ -375,6 +375,7 @@
                     android:layout_marginBottom="8dp"
                     android:visibility="gone"
                     android:soundEffectsEnabled="true"
+                    android:stateListAnimator="@animator/button_hover_press_animator"
                     android:text="Salvar no Dispositivo"
                     android:textAllCaps="false"
                     android:textColor="@android:color/white"
@@ -384,23 +385,24 @@
                     app:iconGravity="textStart"
                     app:iconTint="@android:color/white"
                     app:backgroundTint="@color/status_green"
-                    app:cornerRadius="8dp" />
+                    app:cornerRadius="12dp" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnAdicionarCategoria"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:minHeight="38dp"
+                    android:minHeight="40dp"
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
                     android:soundEffectsEnabled="true"
+                    android:stateListAnimator="@animator/button_hover_press_animator"
                     android:text="+ Adicionar Categoria"
                     android:textAllCaps="false"
                     android:textColor="@android:color/white"
                     android:textSize="12sp"
                     android:textStyle="bold"
                     app:backgroundTint="@color/brand_primary"
-                    app:cornerRadius="8dp"
+                    app:cornerRadius="12dp"
                     tools:ignore="TouchTargetSizeCheck" />
 
                 <com.google.android.material.textfield.TextInputLayout

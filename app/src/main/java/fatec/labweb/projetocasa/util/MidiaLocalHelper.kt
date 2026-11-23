@@ -395,6 +395,32 @@ object MidiaLocalHelper {
     // PERFIL DO USUÁRIO (AVATAR 240x240 E NOME)
     // ==========================================
 
+    fun salvarImagemRecortada240(context: Context, bitmap: Bitmap): File? {
+        val bitmap240 = if (bitmap.width == 240 && bitmap.height == 240) {
+            bitmap
+        } else {
+            Bitmap.createScaledBitmap(bitmap, 240, 240, true)
+        }
+
+        val pastaRecortes = File(context.cacheDir, "recortes_240")
+        if (!pastaRecortes.exists()) pastaRecortes.mkdirs()
+
+        val arquivoDestino = File(pastaRecortes, "recorte_240_${System.currentTimeMillis()}.jpg")
+        return try {
+            FileOutputStream(arquivoDestino).use { out ->
+                bitmap240.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                out.flush()
+            }
+            if (bitmap240 !== bitmap) {
+                bitmap240.recycle()
+            }
+            arquivoDestino
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
+        }
+    }
+
     fun salvarAvatarRecortado240(context: Context, bitmap: Bitmap): File? {
         val bitmap240 = if (bitmap.width == 240 && bitmap.height == 240) {
             bitmap
@@ -589,8 +615,14 @@ object MidiaLocalHelper {
                     put("audioUrl", item.audioUrl ?: "")
                     put("imagem", item.imagem ?: "")
                     put("imagem_id", item.imagem_id ?: "")
+                    put("imagem_sha", item.imagem_sha ?: "")
+                    put("imagem_arquivo", item.imagem_arquivo ?: "")
+                    put("imagem_blocos", item.imagem_blocos ?: 0)
                     put("audio", item.audio ?: "")
                     put("audio_id", item.audio_id ?: "")
+                    put("audio_sha", item.audio_sha ?: "")
+                    put("audio_arquivo", item.audio_arquivo ?: "")
+                    put("audio_blocos", item.audio_blocos ?: 0)
                     put("ordem", item.ordem)
                     put("defaultGender", item.defaultGender.name)
                     put("tipo_audio", if (item.defaultGender == GeneroAudio.MALE) "masculino" else "feminino")
@@ -789,9 +821,13 @@ object MidiaLocalHelper {
                         val imageUri = localPath ?: obj.optString("imageUri").takeIf { it.isNotBlank() } ?: imageUrl
                         val audioUrl = audioPath ?: obj.optString("audioUrl").takeIf { it.isNotBlank() }
                         val imagem = obj.optString("imagem").takeIf { it.isNotBlank() } ?: imageUrl
-                        val imagemId = obj.optString("imagem_id").takeIf { it.isNotBlank() } ?: imagem
+                        val imagemId = obj.optString("imagem_id").takeIf {
+                            it.isNotBlank() && !it.contains("/") && !it.startsWith("http", ignoreCase = true)
+                        }
                         val audio = audioPath ?: obj.optString("audio").takeIf { it.isNotBlank() } ?: audioUrl
-                        val audioId = audioPath ?: obj.optString("audio_id").takeIf { it.isNotBlank() } ?: audio
+                        val audioId = obj.optString("audio_id").takeIf {
+                            it.isNotBlank() && !it.contains("/") && !it.startsWith("http", ignoreCase = true)
+                        }
 
                         lista.add(
                             CategoriaItem(
@@ -800,8 +836,14 @@ object MidiaLocalHelper {
                                 significado = significado,
                                 imagem = imagem,
                                 imagem_id = imagemId,
+                                imagem_sha = obj.optString("imagem_sha").takeIf { it.isNotBlank() },
+                                imagem_arquivo = obj.optString("imagem_arquivo").takeIf { it.isNotBlank() },
+                                imagem_blocos = obj.optInt("imagem_blocos", 0).takeIf { it > 0 },
                                 audio = audio,
                                 audio_id = audioId,
+                                audio_sha = obj.optString("audio_sha").takeIf { it.isNotBlank() },
+                                audio_arquivo = obj.optString("audio_arquivo").takeIf { it.isNotBlank() },
+                                audio_blocos = obj.optInt("audio_blocos", 0).takeIf { it > 0 },
                                 tipo_audio = if (genero == GeneroAudio.MALE) "masculino" else "feminino",
                                 ordem = ordem,
                                 defaultGender = genero,

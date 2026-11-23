@@ -146,11 +146,9 @@ class CategoriaService(
                 val padrao = CategoriaRepository.getCategoriasPadrao()
                 for (cat in padrao) {
                     colecaoCategoriasUser(userId).document(cat.id).set(cat).await()
-                    // Espelha legado
-                    salvarCategoriaLegada(userId, cat)
                 }
                 bumpDispositivos(userId)
-                triggerService.notificarAtualizacao()
+                triggerService.dispararFlagParaTodosDispositivos(userId)
                 padrao
             }
         } catch (e: Exception) {
@@ -196,13 +194,6 @@ class CategoriaService(
                 Log.w(TAG, "Salvar em /usuarios/$userId/categorias/$catId tolerante a regras v2: ${eFs.message}")
             }
 
-            // Espelha na coleção legada para retrocompatibilidade
-            try {
-                salvarCategoriaLegada(userId, catFinal)
-            } catch (eFs: Exception) {
-                Log.w(TAG, "Salvar na coleção legada tolerante a regras v2: ${eFs.message}")
-            }
-
             // Notifica via hardware (bump_dispositivos) e realtime para cada MAC do usuário
             try {
                 bumpDispositivos(userId)
@@ -226,23 +217,6 @@ class CategoriaService(
         return try {
             // Remove da coleção canônica
             colecaoCategoriasUser(userId).document(categoriaId).delete().await()
-
-            // Remove da coleção legada 'categoria'
-            try {
-                firestore.collection(COLECAO_CATEGORIAS).document(categoriaId).delete().await()
-            } catch (ignored: Exception) {}
-
-            // Remove botões associados em 'categoria_botao' legada
-            try {
-                val botoes = firestore.collection(COLECAO_BOTOES)
-                    .whereEqualTo("categoria_id", categoriaId)
-                    .whereEqualTo("owner_uid", userId)
-                    .get()
-                    .await()
-                for (doc in botoes.documents) {
-                    doc.reference.delete().await()
-                }
-            } catch (ignored: Exception) {}
 
             // Notifica hardware e dispara flag nos MACs
             bumpDispositivos(userId)
@@ -326,6 +300,9 @@ class CategoriaService(
         return try {
             var imagemFinal = item.imagem
             var imagemIdFinal = item.imagem_id
+            var imagemShaFinal = item.imagem_sha
+            var imagemArquivoFinal = item.imagem_arquivo
+            var imagemBlocosFinal = item.imagem_blocos
 
             if (context != null && imagemUriLocal != null) {
                 val resUpload = imageProcessor.processarESalvarImagem(
@@ -338,6 +315,9 @@ class CategoriaService(
                     val midia = resUpload.getOrThrow()
                     imagemIdFinal = midia.midiaId
                     imagemFinal = midia.nomeArquivo
+                    imagemShaFinal = midia.sha256
+                    imagemArquivoFinal = midia.nomeArquivo
+                    imagemBlocosFinal = midia.totalBlocos
                 }
             }
 
@@ -364,6 +344,9 @@ class CategoriaService(
                 significado = item.significado.ifBlank { item.rotulo.ifBlank { "Botão" } },
                 imagem = imagemFinal ?: item.imageUrl,
                 imagem_id = imagemIdFinal ?: item.imageUrl,
+                imagem_sha = imagemShaFinal,
+                imagem_arquivo = imagemArquivoFinal,
+                imagem_blocos = imagemBlocosFinal,
                 imageUrl = item.imageUrl ?: imagemFinal,
                 audio = item.audio ?: item.audioUrl,
                 audio_id = item.audio_id ?: item.audioUrl,
@@ -428,29 +411,7 @@ class CategoriaService(
                 Log.w(TAG, "Atualização canônica tolerante a regras v2: ${eFs.message}")
             }
 
-            // Espelha na coleção legada 'categoria_botao'
-            try {
-                val dadosBotao = hashMapOf<String, Any>(
-                    "id" to botaoId,
-                    "categoria_id" to categoriaId,
-                    "rotulo" to itemFinal.rotulo,
-                    "significado" to itemFinal.significado,
-                    "imagem" to (itemFinal.imagem ?: ""),
-                    "imagem_id" to (itemFinal.imagem_id ?: ""),
-                    "imageUrl" to (itemFinal.imageUrl ?: itemFinal.imagem ?: ""),
-                    "imageUri" to (itemFinal.imageUrl ?: itemFinal.imagem ?: ""),
-                    "audio" to (itemFinal.audio ?: ""),
-                    "audio_id" to (itemFinal.audio_id ?: ""),
-                    "audioUrl" to (itemFinal.audioUrl ?: itemFinal.audio ?: ""),
-                    "audioPath" to (itemFinal.audioUrl ?: itemFinal.audio ?: ""),
-                    "ordem" to itemFinal.ordem,
-                    "defaultGender" to itemFinal.defaultGender.name,
-                    "owner_uid" to userId
-                )
-                firestore.collection(COLECAO_BOTOES).document(botaoId).set(dadosBotao).await()
-            } catch (ignored: Exception) {}
-
-            // Notifica hardware e dispara flag nos MACs
+            // Notifica hardware e dispara flag nos MACs (apenas após concluir gravação no Firestore)
             bumpDispositivos(userId)
             triggerService.dispararFlagParaTodosDispositivos(userId)
 
@@ -477,11 +438,6 @@ class CategoriaService(
                 docCatRef.set(cat).await()
             }
 
-            // Remove da coleção legada 'categoria_botao'
-            try {
-                firestore.collection(COLECAO_BOTOES).document(botaoId).delete().await()
-            } catch (ignored: Exception) {}
-
             // Notifica hardware e dispara flag nos MACs
             bumpDispositivos(userId)
             triggerService.dispararFlagParaTodosDispositivos(userId)
@@ -490,30 +446,6 @@ class CategoriaService(
         } catch (e: Exception) {
             Log.e(TAG, "Erro ao excluir botao", e)
             Result.failure(e)
-        }
-    }
-
-    private suspend fun salvarCategoriaLegada(userId: String, categoria: Categoria) {
-        try {
-            val dadosCategoria = hashMapOf<String, Any>(
-                "id" to categoria.id,
-                "nome" to categoria.nome,
-                "slug" to categoria.slug,
-                "cor" to categoria.cor,
-                "ordem" to categoria.ordem,
-                "owner_uid" to userId
-            )
-            categoria.imageUrl?.takeIf { it.isNotBlank() }?.let {
-                dadosCategoria["imageUrl"] = it
-                dadosCategoria["imageUri"] = it
-            }
-            categoria.audioUrl?.takeIf { it.isNotBlank() }?.let {
-                dadosCategoria["audioUrl"] = it
-                dadosCategoria["audioPath"] = it
-            }
-            firestore.collection(COLECAO_CATEGORIAS).document(categoria.id).set(dadosCategoria).await()
-        } catch (e: Exception) {
-            Log.w(TAG, "Falha ao sincronizar categoria na coleção legada: ${e.message}")
         }
     }
 }

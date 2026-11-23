@@ -50,9 +50,26 @@ class Esp32TriggerService(
     }
 
     /**
+     * Remove o nó de controle do dispositivo no RTDB (/dispositivo/controle/{MAC}) ao desvincular.
+     */
+    suspend fun removerNoControleMac(mac: String): Result<Unit> {
+        val macNormalizado = mac.trim().uppercase()
+        if (macNormalizado.isBlank()) {
+            return Result.failure(IllegalArgumentException("MAC do dispositivo inválido"))
+        }
+        return try {
+            rtdb.getReference("dispositivo/controle/$macNormalizado").removeValue().await()
+            Log.d(TAG, "Nó RTDB removido: /dispositivo/controle/$macNormalizado")
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.e(TAG, "Erro ao remover nó RTDB para MAC $macNormalizado", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
      * Dispara a flag de atualização para TODOS os dispositivos vinculados ao usuário.
      * Consulta dispositivos/{MAC} onde owner_uid == userId e aciona /dispositivo/controle/{MAC}.
-     * Também aciona /dispositivo/controle para compatibilidade.
      */
     suspend fun dispararFlagParaTodosDispositivos(userId: String): Result<Int> {
         if (userId.isBlank()) {
@@ -74,15 +91,6 @@ class Esp32TriggerService(
                 }
             }
 
-            // Fallback global em /dispositivo/controle para firmwares em transição
-            try {
-                val payloadGlobal = mapOf(
-                    "atualizar" to true,
-                    "timestamp" to ServerValue.TIMESTAMP
-                )
-                rtdb.getReference("dispositivo/controle").setValue(payloadGlobal).await()
-            } catch (_: Exception) {}
-
             Log.d(TAG, "Flags disparadas para $disparos dispositivos do usuario $userId")
             Result.success(disparos)
         } catch (e: Exception) {
@@ -92,21 +100,14 @@ class Esp32TriggerService(
     }
 
     /**
-     * Mantém assinatura legada direcionando para todos os dispositivos ou nó geral
+     * Dispara atualização para os dispositivos de um usuário (substitui escrita legada no nó global).
      */
-    suspend fun notificarAtualizacao(): Result<Unit> {
-        return try {
-            val payload = mapOf(
-                "atualizar" to true,
-                "timestamp" to ServerValue.TIMESTAMP
-            )
-            rtdb.getReference("dispositivo/controle").setValue(payload).await()
-            Log.d(TAG, "Gatilho global RTDB enviado em /dispositivo/controle")
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Log.e(TAG, "Erro ao disparar gatilho global no RTDB", e)
-            Result.failure(e)
+    suspend fun notificarAtualizacao(userId: String? = null): Result<Unit> {
+        if (userId.isNullOrBlank()) {
+            Log.w(TAG, "notificarAtualizacao chamado sem userId; ignorando escrita legada no nó global /dispositivo/controle.")
+            return Result.success(Unit)
         }
+        return dispararFlagParaTodosDispositivos(userId).map { Unit }
     }
 
     /**

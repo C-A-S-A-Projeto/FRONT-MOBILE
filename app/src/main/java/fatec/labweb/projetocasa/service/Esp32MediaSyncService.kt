@@ -9,6 +9,7 @@ import android.net.Uri
 import android.util.Base64
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
 import fatec.labweb.projetocasa.model.Categoria
@@ -31,18 +32,21 @@ data class MidiaUploadResult(
     val midiaId: String,
     val nomeArquivo: String,
     val sha256: String,
-    val tamanho: Int
+    val tamanho: Int,
+    val totalBlocos: Int = 1
 )
 
 /**
- * Esp32MediaSyncService: Implementa o contrato rigoroso de publicação de mídias e prancha
- * para o hardware C.A.S.A. (ESP32-S3):
+ * Esp32MediaSyncService: Implementa o contrato rigoroso de publicação incremental de mídias
+ * e fast-path de download para o hardware C.A.S.A. (ESP32-S3 v2.10.0):
  *
- * 1. Subir blocos Base64 em /arquivos_midia/{arquivo}/blocos/0000, 0001...
- * 2. Gravar documento /arquivos_midia/{arquivo} { total_blocos, sha256, tamanho, arquivo }
- * 3. Gravar documento /usuarios/{uid}/midias/{imagem_id|audio_id} { arquivo, sha256, tamanho, tipo }
- * 4. Gravar documento /usuarios/{uid}/categorias/{id} { ordem, nome, imagem_id, botoes: [{ordem, id, rotulo, imagem_id, audio_id}] }
- * 5. Por último, disparar a flag no Realtime Database: /dispositivo/controle/{MAC} = { atualizar: true, timestamp: ServerValue.TIMESTAMP }
+ * 1. Deduplicação por SHA-256 (reaproveita midiaId/arquivo/total_blocos sem reenviar)
+ * 2. Subir blocos Base64 em /arquivos_midia/{arquivo}/blocos/0000, 0001...
+ * 3. Gravar documento /arquivos_midia/{arquivo} { total_blocos, sha256, tamanho, arquivo }
+ * 4. Gravar documento /usuarios/{uid}/midias/{imagem_id|audio_id} { arquivo, sha256, tamanho, tipo, total_blocos }
+ * 5. Gravar documento /usuarios/{uid}/categorias/{id} com campos denormalizados de fast-path
+ *    (imagem_sha, imagem_arquivo, imagem_blocos, audio_sha, audio_arquivo, audio_blocos)
+ * 6. Por último (uma única vez), incrementar config_versao e disparar a flag no RTDB: /dispositivo/controle/{MAC}
  */
 class Esp32MediaSyncService(
     private val firestore: FirebaseFirestore = FirebaseFirestore.getInstance(),
@@ -53,47 +57,137 @@ class Esp32MediaSyncService(
         private const val TAG = "Esp32MediaSyncService"
         const val LARGURA_ESP32 = 240
         const val ALTURA_ESP32 = 240
-        const val QUALIDADE_JPEG = 85
+        const val QUALIDADE_JPEG = 78
         // Chunks de 192 KB (múltiplo de 3, sem padding intermediário em Base64)
         const val TAMANHO_BLOCO = 196608
         private const val PREFS_MIDIA_CACHE = "esp32_midia_cache"
     }
 
+    private fun ehMidiaIdValido(id: String?): Boolean {
+        if (id.isNullOrBlank()) return false
+        val s = id.trim()
+        return !s.contains("/") &&
+            !s.startsWith("http", ignoreCase = true) &&
+            !s.startsWith("content:", ignoreCase = true) &&
+            !s.startsWith("file:", ignoreCase = true)
+    }
+
     private fun obterHashCache(context: Context, midiaId: String): String? {
-        if (midiaId.isBlank()) return null
+        if (!ehMidiaIdValido(midiaId)) return null
         val prefs = context.getSharedPreferences(PREFS_MIDIA_CACHE, Context.MODE_PRIVATE)
         return prefs.getString("hash_$midiaId", null)
     }
 
-    private fun salvarHashCache(context: Context, midiaId: String, sha256: String) {
-        if (midiaId.isBlank()) return
+    private fun obterCachePorSha(context: Context, userId: String, sha256: String, tipo: String, tamanhoFallback: Int): MidiaUploadResult? {
         val prefs = context.getSharedPreferences(PREFS_MIDIA_CACHE, Context.MODE_PRIVATE)
-        prefs.edit().putString("hash_$midiaId", sha256).apply()
+        val raw = prefs.getString("sha_${userId}_${tipo}_$sha256", null) ?: return null
+        val partes = raw.split("|")
+        if (partes.size < 3) return null
+        val midiaId = partes[0]
+        val arquivo = partes[1]
+        val blocos = partes[2].toIntOrNull() ?: 0
+        if (!ehMidiaIdValido(midiaId) || arquivo.isBlank() || blocos <= 0) return null
+        return MidiaUploadResult(midiaId, arquivo, sha256, tamanhoFallback, blocos)
     }
 
-    private suspend fun midiaJaExisteNoFirestore(userId: String, midiaId: String, sha256: String): Boolean {
-        if (midiaId.isBlank()) return false
+    private fun salvarHashCache(
+        context: Context,
+        userId: String,
+        tipo: String,
+        midiaId: String,
+        sha256: String,
+        nomeArquivo: String,
+        totalBlocos: Int
+    ) {
+        if (!ehMidiaIdValido(midiaId)) return
+        val prefs = context.getSharedPreferences(PREFS_MIDIA_CACHE, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString("hash_$midiaId", sha256)
+            .putString("arq_$midiaId", nomeArquivo)
+            .putInt("blocos_$midiaId", totalBlocos)
+            .putString("sha_${userId}_${tipo}_$sha256", "$midiaId|$nomeArquivo|$totalBlocos")
+            .apply()
+    }
+
+    private suspend fun obterMidiaExistenteNoFirestore(
+        userId: String,
+        midiaId: String,
+        sha256: String,
+        tamanhoFallback: Int
+    ): MidiaUploadResult? {
+        if (!ehMidiaIdValido(midiaId)) return null
         return try {
             val doc = firestore.collection("usuarios").document(userId)
                 .collection("midias").document(midiaId).get().await()
-            doc.exists() && doc.getString("sha256") == sha256
+            if (doc.exists() && doc.getString("sha256") == sha256) {
+                val arquivo = doc.getString("arquivo") ?: return null
+                val tamanho = doc.getLong("tamanho")?.toInt() ?: tamanhoFallback
+                val blocosDoc = doc.getLong("total_blocos")?.toInt()
+                val totalBlocos = if (blocosDoc != null && blocosDoc > 0) {
+                    blocosDoc
+                } else {
+                    val arqSnap = try {
+                        firestore.collection("arquivos_midia").document(arquivo).get().await()
+                    } catch (_: Exception) { null }
+                    arqSnap?.getLong("total_blocos")?.toInt()?.takeIf { it > 0 }
+                        ?: ((tamanho + TAMANHO_BLOCO - 1) / TAMANHO_BLOCO).coerceAtLeast(1)
+                }
+                MidiaUploadResult(midiaId, arquivo, sha256, tamanho, totalBlocos)
+            } else null
         } catch (_: Exception) {
-            false
+            null
+        }
+    }
+
+    private suspend fun buscarMidiaPorShaNoFirestore(
+        userId: String,
+        sha256: String,
+        tipo: String,
+        tamanhoFallback: Int
+    ): MidiaUploadResult? {
+        return try {
+            // Consulta single-field em sha256 (não exige índice composto no Firestore)
+            val snap = firestore.collection("usuarios").document(userId)
+                .collection("midias")
+                .whereEqualTo("sha256", sha256)
+                .get()
+                .await()
+            val doc = snap.documents.firstOrNull {
+                it.getString("tipo") == tipo
+            } ?: return null
+            val midiaId = doc.id
+            val arquivo = doc.getString("arquivo") ?: return null
+            val tamanho = doc.getLong("tamanho")?.toInt() ?: tamanhoFallback
+            val blocosDoc = doc.getLong("total_blocos")?.toInt()
+            val totalBlocos = if (blocosDoc != null && blocosDoc > 0) {
+                blocosDoc
+            } else {
+                val arqSnap = try {
+                    firestore.collection("arquivos_midia").document(arquivo).get().await()
+                } catch (_: Exception) { null }
+                arqSnap?.getLong("total_blocos")?.toInt()?.takeIf { it > 0 }
+                    ?: ((tamanho + TAMANHO_BLOCO - 1) / TAMANHO_BLOCO).coerceAtLeast(1)
+            }
+            MidiaUploadResult(midiaId, arquivo, sha256, tamanho, totalBlocos)
+        } catch (e: Exception) {
+            Log.w(TAG, "Falha ao buscar mídia por SHA-256 ($tipo): ${e.message}")
+            null
         }
     }
 
     /**
-     * Processa e publica uma imagem no Firestore conforme o contrato:
-     * - JPEG baseline 240x240
-     * - Novo imagem_id (UUID) apenas se a imagem mudou ou for nova
-     * - Fatiamento em blocos Base64 em /arquivos_midia/{arquivo}/blocos/%04d
-     * - Metadados em /usuarios/{uid}/midias/{imagem_id}
+     * Processa e publica uma imagem no Firestore com deduplicação por SHA-256:
+     * - JPEG baseline 240x240 (qualidade 78%, cabe em 1 único bloco)
+     * - Reaproveita midiaId/arquivo/total_blocos se SHA-256 coincidir (sem reupload)
      */
     suspend fun processarESalvarImagem(
         context: Context,
         userId: String,
         fonte: Any,
-        idExistente: String? = null
+        idExistente: String? = null,
+        shaExistente: String? = null,
+        arquivoExistente: String? = null,
+        blocosExistentes: Int? = null
     ): Result<MidiaUploadResult> = withContext(Dispatchers.IO) {
         try {
             val bitmapOriginal = extrairBitmap(context, fonte)
@@ -102,7 +196,7 @@ class Esp32MediaSyncService(
             // 1. Recorta quadrado central e redimensiona para 240x240 sem distorção
             val bitmap240 = cortarERedimensionar(bitmapOriginal, LARGURA_ESP32)
 
-            // 2. Comprime para JPEG Baseline
+            // 2. Comprime para JPEG Baseline (~78% para caber em 1 bloco)
             val bos = ByteArrayOutputStream()
             bitmap240.compress(Bitmap.CompressFormat.JPEG, QUALIDADE_JPEG, bos)
             val bytes = bos.toByteArray()
@@ -110,35 +204,53 @@ class Esp32MediaSyncService(
             // 3. Calcula SHA-256 (64 hex lowercase)
             val sha256 = calcularSha256(bytes)
             val tamanho = bytes.size
+            val totalBlocos = ((tamanho + TAMANHO_BLOCO - 1) / TAMANHO_BLOCO).coerceAtLeast(1)
 
-            // 4. Verificação de deduplicação / cache hit: se a mídia não mudou, NÃO envia de novo
-            if (!idExistente.isNullOrBlank()) {
-                val hashCache = obterHashCache(context, idExistente)
-                val jaValido = if (hashCache == sha256) {
-                    true
-                } else {
-                    midiaJaExisteNoFirestore(userId, idExistente, sha256)
+            // 4. Deduplicação Fast-Path 1: item já tem id válido + sha + arquivo + blocos idênticos
+            if (ehMidiaIdValido(idExistente) && shaExistente == sha256 && !arquivoExistente.isNullOrBlank() && (blocosExistentes ?: 0) > 0) {
+                salvarHashCache(context, userId, "imagem", idExistente!!, sha256, arquivoExistente, blocosExistentes!!)
+                Log.d(TAG, "Imagem inalterada (fast-path): id=$idExistente, sha256=$sha256")
+                return@withContext Result.success(MidiaUploadResult(idExistente, arquivoExistente, sha256, tamanho, blocosExistentes))
+            }
+
+            // 5. Deduplicação Fast-Path 2: cache local por SHA-256 ou idExistente válido
+            obterCachePorSha(context, userId, sha256, "imagem", tamanho)?.let { hitShaLocal ->
+                Log.d(TAG, "Imagem inalterada (cache local SHA): id=${hitShaLocal.midiaId}, sha256=$sha256")
+                return@withContext Result.success(hitShaLocal)
+            }
+
+            if (ehMidiaIdValido(idExistente)) {
+                val prefs = context.getSharedPreferences(PREFS_MIDIA_CACHE, Context.MODE_PRIVATE)
+                val hashCache = obterHashCache(context, idExistente!!)
+                val arqCache = prefs.getString("arq_$idExistente", null)
+                val blocosCache = prefs.getInt("blocos_$idExistente", 0)
+                if (hashCache == sha256 && !arqCache.isNullOrBlank() && blocosCache > 0) {
+                    salvarHashCache(context, userId, "imagem", idExistente, sha256, arqCache, blocosCache)
+                    return@withContext Result.success(MidiaUploadResult(idExistente, arqCache, sha256, tamanho, blocosCache))
                 }
-                if (jaValido) {
-                    salvarHashCache(context, idExistente, sha256)
-                    val nomeArquivoExistente = "$idExistente.jpg"
-                    Log.d(TAG, "Imagem inalterada (cache hit): id=$idExistente, sha256=$sha256. Reenvio dispensado.")
-                    return@withContext Result.success(MidiaUploadResult(idExistente, nomeArquivoExistente, sha256, tamanho))
+                val existentePorId = obterMidiaExistenteNoFirestore(userId, idExistente, sha256, tamanho)
+                if (existentePorId != null) {
+                    salvarHashCache(context, userId, "imagem", existentePorId.midiaId, sha256, existentePorId.nomeArquivo, existentePorId.totalBlocos)
+                    Log.d(TAG, "Imagem inalterada (Firestore id hit): id=${existentePorId.midiaId}, sha256=$sha256")
+                    return@withContext Result.success(existentePorId)
                 }
             }
 
-            // 5. Mídia nova ou alterada: gera novo ID e nome de arquivo único
+            // 6. Deduplicação por SHA-256 na coleção usuarios/{uid}/midias
+            val existentePorSha = buscarMidiaPorShaNoFirestore(userId, sha256, "imagem", tamanho)
+            if (existentePorSha != null) {
+                salvarHashCache(context, userId, "imagem", existentePorSha.midiaId, sha256, existentePorSha.nomeArquivo, existentePorSha.totalBlocos)
+                Log.d(TAG, "Imagem reaproveitada por SHA-256: id=${existentePorSha.midiaId}, sha256=$sha256")
+                return@withContext Result.success(existentePorSha)
+            }
+
+            // 7. Mídia nova ou alterada: gera novo ID e sobe blocos -> arquivos_midia -> midias
             val midiaId = "img_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16)
             val nomeArquivo = "$midiaId.jpg"
-            salvarHashCache(context, midiaId, sha256)
-
-            // 6. Salva em cache local
+            salvarHashCache(context, userId, "imagem", midiaId, sha256, nomeArquivo, totalBlocos)
             salvarCacheLocal(context, nomeArquivo, bytes)
 
-            // 7. Sobe blocos Base64 em /arquivos_midia/{arquivo}/blocos/0000, 0001...
-            val totalBlocos = (tamanho + TAMANHO_BLOCO - 1) / TAMANHO_BLOCO
             val docArquivoRef = firestore.collection("arquivos_midia").document(nomeArquivo)
-
             for (idx in 0 until totalBlocos) {
                 val inicio = idx * TAMANHO_BLOCO
                 val fim = minOf(inicio + TAMANHO_BLOCO, tamanho)
@@ -151,7 +263,6 @@ class Esp32MediaSyncService(
                     .await()
             }
 
-            // 8. Grava documento de metadados do arquivo em /arquivos_midia/{arquivo}
             docArquivoRef.set(
                 mapOf(
                     "arquivo" to nomeArquivo,
@@ -161,7 +272,6 @@ class Esp32MediaSyncService(
                 )
             ).await()
 
-            // 9. Grava metadados da mídia do usuário em /usuarios/{uid}/midias/{midiaId}
             firestore.collection("usuarios").document(userId)
                 .collection("midias").document(midiaId)
                 .set(
@@ -169,12 +279,13 @@ class Esp32MediaSyncService(
                         "arquivo" to nomeArquivo,
                         "sha256" to sha256,
                         "tamanho" to tamanho,
+                        "total_blocos" to totalBlocos,
                         "tipo" to "imagem"
                     )
                 ).await()
 
-            Log.d(TAG, "Imagem processada e salva: id=$midiaId, arquivo=$nomeArquivo, sha256=$sha256, tamanho=$tamanho")
-            Result.success(MidiaUploadResult(midiaId, nomeArquivo, sha256, tamanho))
+            Log.d(TAG, "Imagem processada e salva: id=$midiaId, arquivo=$nomeArquivo, sha256=$sha256, blocos=$totalBlocos")
+            Result.success(MidiaUploadResult(midiaId, nomeArquivo, sha256, tamanho, totalBlocos))
         } catch (e: Exception) {
             Log.e(TAG, "Erro ao processar imagem", e)
             Result.failure(e)
@@ -182,17 +293,17 @@ class Esp32MediaSyncService(
     }
 
     /**
-     * Processa e publica um áudio (MP3 ou WAV) no Firestore conforme o contrato:
-     * - Áudio MP3 ou WAV mono
-     * - Novo audio_id (UUID) apenas se o áudio mudou ou for novo
-     * - Fatiamento em blocos Base64 em /arquivos_midia/{arquivo}/blocos/%04d
-     * - Metadados em /usuarios/{uid}/midias/{audio_id}
+     * Processa e publica um áudio (MP3 ou WAV) no Firestore com deduplicação por SHA-256:
+     * - Reaproveita midiaId/arquivo/total_blocos se SHA-256 coincidir (sem reupload)
      */
     suspend fun processarESalvarAudio(
         context: Context,
         userId: String,
         fonte: Any,
-        idExistente: String? = null
+        idExistente: String? = null,
+        shaExistente: String? = null,
+        arquivoExistente: String? = null,
+        blocosExistentes: Int? = null
     ): Result<MidiaUploadResult> = withContext(Dispatchers.IO) {
         try {
             val (bytes, extensao) = extrairBytesAudio(context, fonte)
@@ -204,33 +315,53 @@ class Esp32MediaSyncService(
 
             val sha256 = calcularSha256(bytes)
             val tamanho = bytes.size
+            val totalBlocos = ((tamanho + TAMANHO_BLOCO - 1) / TAMANHO_BLOCO).coerceAtLeast(1)
 
-            // Verificação de deduplicação / cache hit: se o áudio não mudou, NÃO envia de novo
-            if (!idExistente.isNullOrBlank()) {
-                val hashCache = obterHashCache(context, idExistente)
-                val jaValido = if (hashCache == sha256) {
-                    true
-                } else {
-                    midiaJaExisteNoFirestore(userId, idExistente, sha256)
+            // 1. Deduplicação Fast-Path 1: item já tem id válido + sha + arquivo + blocos idênticos
+            if (ehMidiaIdValido(idExistente) && shaExistente == sha256 && !arquivoExistente.isNullOrBlank() && (blocosExistentes ?: 0) > 0) {
+                salvarHashCache(context, userId, "audio", idExistente!!, sha256, arquivoExistente, blocosExistentes!!)
+                Log.d(TAG, "Áudio inalterado (fast-path): id=$idExistente, sha256=$sha256")
+                return@withContext Result.success(MidiaUploadResult(idExistente, arquivoExistente, sha256, tamanho, blocosExistentes))
+            }
+
+            // 2. Deduplicação Fast-Path 2: cache local por SHA-256 ou idExistente válido
+            obterCachePorSha(context, userId, sha256, "audio", tamanho)?.let { hitShaLocal ->
+                Log.d(TAG, "Áudio inalterado (cache local SHA): id=${hitShaLocal.midiaId}, sha256=$sha256")
+                return@withContext Result.success(hitShaLocal)
+            }
+
+            if (ehMidiaIdValido(idExistente)) {
+                val prefs = context.getSharedPreferences(PREFS_MIDIA_CACHE, Context.MODE_PRIVATE)
+                val hashCache = obterHashCache(context, idExistente!!)
+                val arqCache = prefs.getString("arq_$idExistente", null)
+                val blocosCache = prefs.getInt("blocos_$idExistente", 0)
+                if (hashCache == sha256 && !arqCache.isNullOrBlank() && blocosCache > 0) {
+                    salvarHashCache(context, userId, "audio", idExistente, sha256, arqCache, blocosCache)
+                    return@withContext Result.success(MidiaUploadResult(idExistente, arqCache, sha256, tamanho, blocosCache))
                 }
-                if (jaValido) {
-                    salvarHashCache(context, idExistente, sha256)
-                    val nomeArquivoExistente = "$idExistente.$extensao"
-                    Log.d(TAG, "Áudio inalterado (cache hit): id=$idExistente, sha256=$sha256. Reenvio dispensado.")
-                    return@withContext Result.success(MidiaUploadResult(idExistente, nomeArquivoExistente, sha256, tamanho))
+                val existentePorId = obterMidiaExistenteNoFirestore(userId, idExistente, sha256, tamanho)
+                if (existentePorId != null) {
+                    salvarHashCache(context, userId, "audio", existentePorId.midiaId, sha256, existentePorId.nomeArquivo, existentePorId.totalBlocos)
+                    Log.d(TAG, "Áudio inalterado (Firestore id hit): id=${existentePorId.midiaId}, sha256=$sha256")
+                    return@withContext Result.success(existentePorId)
                 }
             }
 
-            // Mídia nova ou alterada: gera novo ID e nome de arquivo único
+            // 3. Deduplicação por SHA-256 na coleção usuarios/{uid}/midias
+            val existentePorSha = buscarMidiaPorShaNoFirestore(userId, sha256, "audio", tamanho)
+            if (existentePorSha != null) {
+                salvarHashCache(context, userId, "audio", existentePorSha.midiaId, sha256, existentePorSha.nomeArquivo, existentePorSha.totalBlocos)
+                Log.d(TAG, "Áudio reaproveitado por SHA-256: id=${existentePorSha.midiaId}, sha256=$sha256")
+                return@withContext Result.success(existentePorSha)
+            }
+
+            // 4. Mídia nova ou alterada: sobe blocos -> arquivos_midia -> midias
             val midiaId = "aud_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16)
             val nomeArquivo = "$midiaId.$extensao"
-            salvarHashCache(context, midiaId, sha256)
-
+            salvarHashCache(context, userId, "audio", midiaId, sha256, nomeArquivo, totalBlocos)
             salvarCacheLocal(context, nomeArquivo, bytes)
 
-            val totalBlocos = (tamanho + TAMANHO_BLOCO - 1) / TAMANHO_BLOCO
             val docArquivoRef = firestore.collection("arquivos_midia").document(nomeArquivo)
-
             for (idx in 0 until totalBlocos) {
                 val inicio = idx * TAMANHO_BLOCO
                 val fim = minOf(inicio + TAMANHO_BLOCO, tamanho)
@@ -259,12 +390,13 @@ class Esp32MediaSyncService(
                         "arquivo" to nomeArquivo,
                         "sha256" to sha256,
                         "tamanho" to tamanho,
+                        "total_blocos" to totalBlocos,
                         "tipo" to "audio"
                     )
                 ).await()
 
-            Log.d(TAG, "Áudio processado e salvo: id=$midiaId, arquivo=$nomeArquivo, sha256=$sha256, tamanho=$tamanho")
-            Result.success(MidiaUploadResult(midiaId, nomeArquivo, sha256, tamanho))
+            Log.d(TAG, "Áudio processado e salvo: id=$midiaId, arquivo=$nomeArquivo, sha256=$sha256, blocos=$totalBlocos")
+            Result.success(MidiaUploadResult(midiaId, nomeArquivo, sha256, tamanho, totalBlocos))
         } catch (e: Exception) {
             Log.e(TAG, "Erro ao processar áudio", e)
             Result.failure(e)
@@ -272,28 +404,44 @@ class Esp32MediaSyncService(
     }
 
     /**
-     * Sincroniza a prancha completa do usuário no Cloud Firestore e notifica os dispositivos via RTDB:
-     * Pipeline estrito:
-     * 1. Subir blocos
-     * 2. arquivos_midia
-     * 3. midias
-     * 4. categorias (/usuarios/{uid}/categorias/{id})
-     * 5. Disparar a flag em /dispositivo/controle/{MAC} para cada aparelho
+     * Sincroniza a prancha completa do usuário no Cloud Firestore com sync incremental (git pull)
+     * e fast-path de download (imagem_sha, imagem_arquivo, imagem_blocos, audio_sha, audio_arquivo, audio_blocos).
+     * Dispara o gatilho RTDB uma única vez após todas as gravações no Firestore concluírem.
      */
     suspend fun sincronizarPranchaCompleta(
         context: Context,
         userId: String,
-        categorias: List<Categoria>
+        categorias: List<Categoria>,
+        dispararTrigger: Boolean = true
     ): Result<Int> = withContext(Dispatchers.IO) {
         try {
+            // Carrega categorias remotas existentes para preservar metadados de mídia de itens não modificados
+            val categoriasRemotasMap = try {
+                firestore.collection("usuarios").document(userId)
+                    .collection("categorias").get().await()
+                    .documents.mapNotNull { it.toObject(Categoria::class.java) }
+                    .associateBy { it.id }
+            } catch (_: Exception) {
+                emptyMap()
+            }
+
             val limiteCategorias = minOf(categorias.size, 3)
 
             for (catIdx in 0 until limiteCategorias) {
                 val cat = categorias[catIdx]
                 cat.ordem = catIdx
+                val catRemota = categoriasRemotasMap[cat.id]
 
-                // 1. Processa imagem do ícone da categoria se houver
-                var catImagemId = cat.imagem_id ?: ""
+                // 1.1 Processa imagem do ícone da categoria
+                var catImagemId = catRemota?.imagem_id?.takeIf { ehMidiaIdValido(it) }
+                    ?: cat.imagem_id?.takeIf { ehMidiaIdValido(it) } ?: ""
+                var catImagemSha = catRemota?.imagem_sha?.takeIf { it.isNotBlank() }
+                    ?: cat.imagem_sha?.takeIf { it.isNotBlank() } ?: ""
+                var catImagemArq = catRemota?.imagem_arquivo?.takeIf { it.isNotBlank() }
+                    ?: cat.imagem_arquivo?.takeIf { it.isNotBlank() } ?: ""
+                var catImagemBlocos = catRemota?.imagem_blocos?.takeIf { it > 0 }
+                    ?: cat.imagem_blocos?.takeIf { it > 0 } ?: 0
+
                 val imgLocalCat = MidiaLocalHelper.obterArquivoLocal(context, cat.id)
                 val fonteImgCat: Any? = when {
                     imgLocalCat != null && imgLocalCat.exists() -> imgLocalCat
@@ -303,15 +451,44 @@ class Esp32MediaSyncService(
                 }
 
                 if (fonteImgCat != null) {
-                    val resImg = processarESalvarImagem(context, userId, fonteImgCat, cat.imagem_id)
+                    val resImg = processarESalvarImagem(
+                        context = context,
+                        userId = userId,
+                        fonte = fonteImgCat,
+                        idExistente = catImagemId.ifBlank { null },
+                        shaExistente = catImagemSha.ifBlank { null },
+                        arquivoExistente = catImagemArq.ifBlank { null },
+                        blocosExistentes = catImagemBlocos.takeIf { it > 0 }
+                    )
                     if (resImg.isSuccess) {
-                        catImagemId = resImg.getOrThrow().midiaId
-                        cat.imagem_id = catImagemId
+                        val m = resImg.getOrThrow()
+                        catImagemId = m.midiaId
+                        catImagemSha = m.sha256
+                        catImagemArq = m.nomeArquivo
+                        catImagemBlocos = m.totalBlocos
                     }
+                } else {
+                    // Imagem removida: limpa campos de fast-path
+                    catImagemId = ""
+                    catImagemSha = ""
+                    catImagemArq = ""
+                    catImagemBlocos = 0
                 }
+                cat.imagem_id = catImagemId.ifBlank { null }
+                cat.imagem_sha = catImagemSha.ifBlank { null }
+                cat.imagem_arquivo = catImagemArq.ifBlank { null }
+                cat.imagem_blocos = catImagemBlocos.takeIf { it > 0 }
 
                 // 1.2 Processa áudio da categoria
-                var catAudioId = cat.audio_id ?: ""
+                var catAudioId = catRemota?.audio_id?.takeIf { ehMidiaIdValido(it) }
+                    ?: cat.audio_id?.takeIf { ehMidiaIdValido(it) } ?: ""
+                var catAudioSha = catRemota?.audio_sha?.takeIf { it.isNotBlank() }
+                    ?: cat.audio_sha?.takeIf { it.isNotBlank() } ?: ""
+                var catAudioArq = catRemota?.audio_arquivo?.takeIf { it.isNotBlank() }
+                    ?: cat.audio_arquivo?.takeIf { it.isNotBlank() } ?: ""
+                var catAudioBlocos = catRemota?.audio_blocos?.takeIf { it > 0 }
+                    ?: cat.audio_blocos?.takeIf { it > 0 } ?: 0
+
                 val audioLocalCat = MidiaLocalHelper.obterAudioLocal(context, cat.id)
                 val fonteAudioCat: Any? = when {
                     audioLocalCat != null && audioLocalCat.exists() -> audioLocalCat
@@ -326,41 +503,99 @@ class Esp32MediaSyncService(
                 }
 
                 if (fonteAudioCat != null) {
-                    val resAudio = processarESalvarAudio(context, userId, fonteAudioCat, cat.audio_id)
+                    val resAudio = processarESalvarAudio(
+                        context = context,
+                        userId = userId,
+                        fonte = fonteAudioCat,
+                        idExistente = catAudioId.ifBlank { null },
+                        shaExistente = catAudioSha.ifBlank { null },
+                        arquivoExistente = catAudioArq.ifBlank { null },
+                        blocosExistentes = catAudioBlocos.takeIf { it > 0 }
+                    )
                     if (resAudio.isSuccess) {
-                        catAudioId = resAudio.getOrThrow().midiaId
-                        cat.audio_id = catAudioId
+                        val m = resAudio.getOrThrow()
+                        catAudioId = m.midiaId
+                        catAudioSha = m.sha256
+                        catAudioArq = m.nomeArquivo
+                        catAudioBlocos = m.totalBlocos
                     }
+                } else {
+                    catAudioId = ""
+                    catAudioSha = ""
+                    catAudioArq = ""
+                    catAudioBlocos = 0
                 }
+                cat.audio_id = catAudioId.ifBlank { null }
+                cat.audio_sha = catAudioSha.ifBlank { null }
+                cat.audio_arquivo = catAudioArq.ifBlank { null }
+                cat.audio_blocos = catAudioBlocos.takeIf { it > 0 }
 
                 // 2. Processa cada botão da categoria (máx 5)
+                val botoesRemotosMap = catRemota?.botoes?.associateBy { it.id } ?: emptyMap()
                 val botoesLista = mutableListOf<Map<String, Any>>()
                 val limiteBotoes = minOf(cat.botoes.size, 5)
 
                 for (btnIdx in 0 until limiteBotoes) {
                     val btn = cat.botoes[btnIdx]
                     btn.ordem = btnIdx
+                    val btnRemoto = botoesRemotosMap[btn.id]
 
                     // 2.1 Imagem do botão
-                    var btnImagemId = btn.imagem_id ?: ""
+                    var btnImagemId = btnRemoto?.imagem_id?.takeIf { ehMidiaIdValido(it) }
+                        ?: btn.imagem_id?.takeIf { ehMidiaIdValido(it) } ?: ""
+                    var btnImagemSha = btnRemoto?.imagem_sha?.takeIf { it.isNotBlank() }
+                        ?: btn.imagem_sha?.takeIf { it.isNotBlank() } ?: ""
+                    var btnImagemArq = btnRemoto?.imagem_arquivo?.takeIf { it.isNotBlank() }
+                        ?: btn.imagem_arquivo?.takeIf { it.isNotBlank() } ?: ""
+                    var btnImagemBlocos = btnRemoto?.imagem_blocos?.takeIf { it > 0 }
+                        ?: btn.imagem_blocos?.takeIf { it > 0 } ?: 0
+
                     val imgLocalBtn = MidiaLocalHelper.obterArquivoLocal(context, btn.id)
                     val fonteImgBtn: Any? = when {
                         imgLocalBtn != null && imgLocalBtn.exists() -> imgLocalBtn
                         !btn.localPath.isNullOrBlank() && File(btn.localPath!!).exists() -> File(btn.localPath!!)
-                        DesenhoBotao.obterDrawable(btn.rotulo) != null -> DesenhoBotao.obterDrawable(btn.rotulo)
+                        DesenhoBotao.obterDrawable(btn.rotulo, btn.significado) != null -> DesenhoBotao.obterDrawable(btn.rotulo, btn.significado)
                         else -> null
                     }
 
                     if (fonteImgBtn != null) {
-                        val resImg = processarESalvarImagem(context, userId, fonteImgBtn, btn.imagem_id)
+                        val resImg = processarESalvarImagem(
+                            context = context,
+                            userId = userId,
+                            fonte = fonteImgBtn,
+                            idExistente = btnImagemId.ifBlank { null },
+                            shaExistente = btnImagemSha.ifBlank { null },
+                            arquivoExistente = btnImagemArq.ifBlank { null },
+                            blocosExistentes = btnImagemBlocos.takeIf { it > 0 }
+                        )
                         if (resImg.isSuccess) {
-                            btnImagemId = resImg.getOrThrow().midiaId
-                            btn.imagem_id = btnImagemId
+                            val m = resImg.getOrThrow()
+                            btnImagemId = m.midiaId
+                            btnImagemSha = m.sha256
+                            btnImagemArq = m.nomeArquivo
+                            btnImagemBlocos = m.totalBlocos
                         }
+                    } else {
+                        btnImagemId = ""
+                        btnImagemSha = ""
+                        btnImagemArq = ""
+                        btnImagemBlocos = 0
                     }
+                    btn.imagem_id = btnImagemId.ifBlank { null }
+                    btn.imagem_sha = btnImagemSha.ifBlank { null }
+                    btn.imagem_arquivo = btnImagemArq.ifBlank { null }
+                    btn.imagem_blocos = btnImagemBlocos.takeIf { it > 0 }
 
                     // 2.2 Áudio do botão
-                    var btnAudioId = btn.audio_id ?: ""
+                    var btnAudioId = btnRemoto?.audio_id?.takeIf { ehMidiaIdValido(it) }
+                        ?: btn.audio_id?.takeIf { ehMidiaIdValido(it) } ?: ""
+                    var btnAudioSha = btnRemoto?.audio_sha?.takeIf { it.isNotBlank() }
+                        ?: btn.audio_sha?.takeIf { it.isNotBlank() } ?: ""
+                    var btnAudioArq = btnRemoto?.audio_arquivo?.takeIf { it.isNotBlank() }
+                        ?: btn.audio_arquivo?.takeIf { it.isNotBlank() } ?: ""
+                    var btnAudioBlocos = btnRemoto?.audio_blocos?.takeIf { it > 0 }
+                        ?: btn.audio_blocos?.takeIf { it > 0 } ?: 0
+
                     val audioLocalBtn = MidiaLocalHelper.obterAudioLocal(context, btn.id)
                     val fonteAudioBtn: Any? = when {
                         audioLocalBtn != null && audioLocalBtn.exists() -> audioLocalBtn
@@ -372,25 +607,52 @@ class Esp32MediaSyncService(
                     }
 
                     if (fonteAudioBtn != null) {
-                        val resAudio = processarESalvarAudio(context, userId, fonteAudioBtn, btn.audio_id)
+                        val resAudio = processarESalvarAudio(
+                            context = context,
+                            userId = userId,
+                            fonte = fonteAudioBtn,
+                            idExistente = btnAudioId.ifBlank { null },
+                            shaExistente = btnAudioSha.ifBlank { null },
+                            arquivoExistente = btnAudioArq.ifBlank { null },
+                            blocosExistentes = btnAudioBlocos.takeIf { it > 0 }
+                        )
                         if (resAudio.isSuccess) {
-                            btnAudioId = resAudio.getOrThrow().midiaId
-                            btn.audio_id = btnAudioId
+                            val m = resAudio.getOrThrow()
+                            btnAudioId = m.midiaId
+                            btnAudioSha = m.sha256
+                            btnAudioArq = m.nomeArquivo
+                            btnAudioBlocos = m.totalBlocos
                         }
+                    } else {
+                        btnAudioId = ""
+                        btnAudioSha = ""
+                        btnAudioArq = ""
+                        btnAudioBlocos = 0
                     }
+                    btn.audio_id = btnAudioId.ifBlank { null }
+                    btn.audio_sha = btnAudioSha.ifBlank { null }
+                    btn.audio_arquivo = btnAudioArq.ifBlank { null }
+                    btn.audio_blocos = btnAudioBlocos.takeIf { it > 0 }
 
                     botoesLista.add(
                         mapOf(
                             "ordem" to btnIdx,
                             "id" to btn.id,
                             "rotulo" to btn.rotulo,
+                            "significado" to btn.significado.ifBlank { btn.rotulo },
                             "imagem_id" to btnImagemId,
-                            "audio_id" to btnAudioId
+                            "imagem_sha" to btnImagemSha,
+                            "imagem_arquivo" to btnImagemArq,
+                            "imagem_blocos" to btnImagemBlocos,
+                            "audio_id" to btnAudioId,
+                            "audio_sha" to btnAudioSha,
+                            "audio_arquivo" to btnAudioArq,
+                            "audio_blocos" to btnAudioBlocos
                         )
                     )
                 }
 
-                // 3. Salva categoria no Firestore canônico: /usuarios/{uid}/categorias/{id}
+                // 3. Salva categoria no Firestore canônico com todos os campos de fast-path
                 val docCategoriaMap = mapOf(
                     "id" to cat.id,
                     "nome" to cat.nome,
@@ -398,7 +660,13 @@ class Esp32MediaSyncService(
                     "cor" to cat.cor,
                     "ordem" to catIdx,
                     "imagem_id" to catImagemId,
+                    "imagem_sha" to catImagemSha,
+                    "imagem_arquivo" to catImagemArq,
+                    "imagem_blocos" to catImagemBlocos,
                     "audio_id" to catAudioId,
+                    "audio_sha" to catAudioSha,
+                    "audio_arquivo" to catAudioArq,
+                    "audio_blocos" to catAudioBlocos,
                     "botoes" to botoesLista
                 )
 
@@ -406,13 +674,30 @@ class Esp32MediaSyncService(
                     .collection("categorias").document(cat.id)
                     .set(docCategoriaMap, SetOptions.merge())
                     .await()
+
+                // Persiste os metadados de fast-path localmente para o próximo sync incremental
+                MidiaLocalHelper.salvarBotoesCategoriaLocalmente(context, cat.id, cat.botoes)
             }
 
-            // 4. Dispara a flag no Realtime Database para TODOS os dispositivos vinculados ao usuário
-            // no nó oficial: /dispositivo/controle/{MAC} = { atualizar: true, timestamp: ServerValue.TIMESTAMP }
-            val countDisparos = triggerService.dispararFlagParaTodosDispositivos(userId).getOrDefault(0)
+            // 4. Somente após TODAS as gravações no Firestore (blocos, arquivos_midia, midias e categorias):
+            // incrementa config_versao e dispara a flag no RTDB uma única vez por dispositivo
+            var countDisparos = 0
+            if (dispararTrigger) {
+                try {
+                    val snapsDisp = firestore.collection("dispositivos")
+                        .whereEqualTo("owner_uid", userId)
+                        .get()
+                        .await()
+                    for (doc in snapsDisp.documents) {
+                        try {
+                            doc.reference.update("config_versao", FieldValue.increment(1)).await()
+                        } catch (_: Exception) {}
+                    }
+                } catch (_: Exception) {}
+                countDisparos = triggerService.dispararFlagParaTodosDispositivos(userId).getOrDefault(0)
+            }
 
-            Log.d(TAG, "Prancha sincronizada com sucesso para $limiteCategorias categorias. Flags enviadas: $countDisparos")
+            Log.d(TAG, "Prancha sincronizada (incremental/fast-path) para $limiteCategorias categorias. Flags enviadas: $countDisparos")
             Result.success(countDisparos)
         } catch (e: Exception) {
             Log.e(TAG, "Erro ao sincronizar prancha completa", e)

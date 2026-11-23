@@ -25,7 +25,8 @@ data class ProcessamentoMidiaResult(
     val nomeArquivo: String,
     val arquivoLocal: File,
     val sha256: String,
-    val tamanho: Int
+    val tamanho: Int,
+    val totalBlocos: Int = 1
 )
 
 class Esp32ImageProcessor(
@@ -34,7 +35,7 @@ class Esp32ImageProcessor(
     companion object {
         const val LARGURA_ESP32 = 240
         const val ALTURA_ESP32 = 240
-        const val QUALIDADE_JPEG = 85
+        const val QUALIDADE_JPEG = 78
         // Alinhado com a Web API CASA-API (storage.py): 192 KB (múltiplo de 3, sem padding intermediário)
         const val TAMANHO_BLOCO = 196608 // 192 * 1024 bytes
     }
@@ -69,31 +70,59 @@ class Esp32ImageProcessor(
             bitmap240.compress(Bitmap.CompressFormat.JPEG, QUALIDADE_JPEG, outputStream)
             val bytes = outputStream.toByteArray()
 
-            // 3. Calcula SHA-256
+            // 3. Calcula SHA-256 (64 chars hex minúsculo)
             val sha256 = calcularSha256(bytes)
+            val totalBlocos = (bytes.size + TAMANHO_BLOCO - 1) / TAMANHO_BLOCO
 
-            // 4. Salva cópia local em filesDir/uploads
             val uploadsDir = File(context.filesDir, "uploads")
             if (!uploadsDir.exists()) uploadsDir.mkdirs()
 
-            val nomeArquivo = "${UUID.randomUUID().toString().replace("-", "")}.jpg"
+            // 4. Deduplicação por SHA-256 (consulta single-field sem necessidade de índice composto)
+            try {
+                val existenteSnap = firestore.collection("usuarios")
+                    .document(userId)
+                    .collection("midias")
+                    .whereEqualTo("sha256", sha256)
+                    .get()
+                    .await()
+
+                val docExistente = existenteSnap.documents.firstOrNull {
+                    it.getString("tipo") == "imagem"
+                }
+                if (docExistente != null) {
+                    val midiaIdExistente = docExistente.id
+                    val arquivoExistente = docExistente.getString("arquivo") ?: "$midiaIdExistente.jpg"
+                    val arqDoc = try {
+                        firestore.collection("arquivos_midia").document(arquivoExistente).get().await()
+                    } catch (_: Exception) { null }
+                    val blocosExistentes = arqDoc?.getLong("total_blocos")?.toInt()?.takeIf { it > 0 } ?: totalBlocos
+                    val arquivoLocal = File(uploadsDir, arquivoExistente)
+                    if (!arquivoLocal.exists()) {
+                        FileOutputStream(arquivoLocal).use { fos -> fos.write(bytes) }
+                    }
+                    return@withContext Result.success(
+                        ProcessamentoMidiaResult(
+                            midiaId = midiaIdExistente,
+                            nomeArquivo = arquivoExistente,
+                            arquivoLocal = arquivoLocal,
+                            sha256 = sha256,
+                            tamanho = bytes.size,
+                            totalBlocos = blocosExistentes
+                        )
+                    )
+                }
+            } catch (_: Exception) {}
+
+            // 5. Salva cópia local em filesDir/uploads
+            val midiaId = "img_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16)
+            val nomeArquivo = "$midiaId.jpg"
             val arquivoLocal = File(uploadsDir, nomeArquivo)
             FileOutputStream(arquivoLocal).use { fos ->
                 fos.write(bytes)
             }
 
-            // 5. Salva no Cloud Firestore na coleção /arquivos_midia em blocos Base64
-            val totalBlocos = (bytes.size + TAMANHO_BLOCO - 1) / TAMANHO_BLOCO
+            // 6. Sobe blocos Base64 PRIMEIRO, depois metadados de /arquivos_midia/{arquivo}
             val docArquivoRef = firestore.collection("arquivos_midia").document(nomeArquivo)
-            docArquivoRef.set(
-                mapOf(
-                    "arquivo" to nomeArquivo,
-                    "tamanho" to bytes.size,
-                    "sha256" to sha256,
-                    "total_blocos" to totalBlocos
-                )
-            ).await()
-
             for (idx in 0 until totalBlocos) {
                 val inicio = idx * TAMANHO_BLOCO
                 val fim = minOf(inicio + TAMANHO_BLOCO, bytes.size)
@@ -110,8 +139,16 @@ class Esp32ImageProcessor(
                     ).await()
             }
 
-            // 6. Registra metadados na subcoleção do usuário /usuarios/{uid}/midias
-            val midiaId = UUID.randomUUID().toString().replace("-", "").substring(0, 16)
+            docArquivoRef.set(
+                mapOf(
+                    "arquivo" to nomeArquivo,
+                    "tamanho" to bytes.size,
+                    "sha256" to sha256,
+                    "total_blocos" to totalBlocos
+                )
+            ).await()
+
+            // 7. Registra metadados na subcoleção do usuário /usuarios/{uid}/midias
             val formatoIso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
                 timeZone = TimeZone.getTimeZone("UTC")
             }
@@ -122,6 +159,7 @@ class Esp32ImageProcessor(
                 "mime" to "image/jpeg",
                 "tamanho" to bytes.size,
                 "sha256" to sha256,
+                "total_blocos" to totalBlocos,
                 "criado_em" to formatoIso.format(Date())
             )
             firestore.collection("usuarios")
@@ -137,7 +175,8 @@ class Esp32ImageProcessor(
                     nomeArquivo = nomeArquivo,
                     arquivoLocal = arquivoLocal,
                     sha256 = sha256,
-                    tamanho = bytes.size
+                    tamanho = bytes.size,
+                    totalBlocos = totalBlocos
                 )
             )
         } catch (e: Exception) {

@@ -35,12 +35,13 @@ data class DadosDispositivo(
     val volume: Int? = null,
 
     // Gestão de Wi-Fi no dispositivo (v7+)
-    val wifi_versao: Int = 1,
-    val wifi_versao_aplicada: Int = 1,
+    val wifi_versao: Int = 0,
+    val wifi_versao_aplicada: Int = -1,
     val wifi_status: String = "ok",
     val wifi_erro: String? = null,
     val wifi_redes: List<Map<String, Any>> = emptyList(),
     val chave_wifi: String? = null,
+    val pareado_em: String? = null,
     val criado_em: String? = null,
 
     // Personalização

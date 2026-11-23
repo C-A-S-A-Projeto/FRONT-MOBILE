@@ -93,57 +93,58 @@ abstract class BaseDrawerActivity : AppCompatActivity() {
     }
 
     /**
-     * Expande o Menu de Navegação para ocupar 100% da viewport (Full-Screen em Smartphones e Tablets),
-     * removendo limites de largura máxima (maxWidth) e margem lateral do DrawerLayout e aplicando Safe Areas.
+     * Configura o Menu de Navegação lateral para ocupar 70% da largura da tela,
+     * respeitando Safe Areas em smartphones e tablets.
      */
     private fun configurarMenuTelaCheiaResponsivo() {
         val metrics = resources.displayMetrics
         val larguraTela = metrics.widthPixels
+        val larguraSidebar = (larguraTela * 0.70f).toInt()
         val alturaTela = metrics.heightPixels
         val density = metrics.density
 
-        // 1. Remove a margem mínima de 64dp do DrawerLayout para permitir 100% da largura da tela
+        // 1. Remove a margem mínima fixa do DrawerLayout para permitir exatamente 70% em qualquer tela
         try {
             val fieldMargin = DrawerLayout::class.java.getDeclaredField("mMinDrawerMargin")
             fieldMargin.isAccessible = true
             fieldMargin.setInt(drawerLayout, 0)
         } catch (_: Exception) {}
 
-        // 2. Remove o limite interno maxWidth (280dp/320dp) do NavigationView em smartphones e tablets
+        // 2. Define o limite interno maxWidth do NavigationView exatamente como 70% da largura
         try {
             val fieldMaxWidth = NavigationView::class.java.getDeclaredField("maxWidth")
             fieldMaxWidth.isAccessible = true
-            fieldMaxWidth.setInt(navView, larguraTela.coerceAtLeast(10000))
+            fieldMaxWidth.setInt(navView, larguraSidebar)
         } catch (_: Exception) {}
 
         navView.layoutParams = (navView.layoutParams as? DrawerLayout.LayoutParams)?.apply {
-            width = ViewGroup.LayoutParams.MATCH_PARENT
+            width = larguraSidebar
             height = ViewGroup.LayoutParams.MATCH_PARENT
             gravity = GravityCompat.END
         } ?: DrawerLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
+            larguraSidebar,
             ViewGroup.LayoutParams.MATCH_PARENT,
             GravityCompat.END
         )
-        navView.minimumWidth = larguraTela
+        navView.minimumWidth = larguraSidebar
         navView.minimumHeight = alturaTela
 
         val headerView = navView.getHeaderView(0) ?: return
         val containerFull = headerView.findViewById<View>(R.id.containerMenuFullViewport) ?: headerView
 
         headerView.layoutParams = headerView.layoutParams?.apply {
-            width = ViewGroup.LayoutParams.MATCH_PARENT
+            width = larguraSidebar
             height = alturaTela
-        } ?: ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, alturaTela)
-        headerView.minimumWidth = larguraTela
+        } ?: ViewGroup.LayoutParams(larguraSidebar, alturaTela)
+        headerView.minimumWidth = larguraSidebar
         headerView.minimumHeight = alturaTela
         containerFull.minimumHeight = alturaTela
 
         (headerView.parent as? View)?.let { parentHeader ->
-            parentHeader.minimumWidth = larguraTela
+            parentHeader.minimumWidth = larguraSidebar
             parentHeader.minimumHeight = alturaTela
             parentHeader.layoutParams = parentHeader.layoutParams?.apply {
-                width = ViewGroup.LayoutParams.MATCH_PARENT
+                width = larguraSidebar
                 height = ViewGroup.LayoutParams.MATCH_PARENT
             }
         }

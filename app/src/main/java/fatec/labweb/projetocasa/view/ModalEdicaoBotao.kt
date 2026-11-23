@@ -36,6 +36,7 @@ import fatec.labweb.projetocasa.model.GeneroAudio
 import fatec.labweb.projetocasa.repository.CategoriaRepository
 import fatec.labweb.projetocasa.util.AudioDspHelper
 import fatec.labweb.projetocasa.util.AudioPredefinidoHelper
+import fatec.labweb.projetocasa.util.DeviceUiAnimator
 import fatec.labweb.projetocasa.util.MidiaLocalHelper
 import fatec.labweb.projetocasa.util.SoundManager
 import java.io.File
@@ -71,6 +72,7 @@ class ModalEdicaoBotao(
     var uriAudioSelecionado: Uri? = null
     var arquivoAudioGravado: File? = null
     var desenhoSelecionado: DesenhoBotao? = null
+    private var restaurouImagemPadrao: Boolean = false
     var generoSelecionado: GeneroAudio = GeneroAudio.FEMALE
     private var alterouGeneroOuRotulo: Boolean = false
 
@@ -97,13 +99,10 @@ class ModalEdicaoBotao(
         uriAudioSelecionado = null
         arquivoAudioGravado = null
         desenhoSelecionado = null
+        restaurouImagemPadrao = false
         alterouGeneroOuRotulo = false
 
         val isEdicao = itemExistente != null
-        if (isEdicao && itemExistente != null && (itemExistente.isPredefined || (!itemExistente.isCustom && CategoriaRepository.isAcaoPredefinida(itemExistente)))) {
-            Toast.makeText(activity, CategoriaRepository.MSG_ACAO_PREDEFINIDA_IMUTAVEL, Toast.LENGTH_LONG).show()
-            return
-        }
 
         val idParaAudio = itemExistente?.id?.takeIf { it.isNotBlank() }
             ?: ("btn_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10))
@@ -141,7 +140,7 @@ class ModalEdicaoBotao(
         btnGravar = dialogView.findViewById<MaterialButton>(R.id.btnGravarAudio)
         btnParar = dialogView.findViewById<MaterialButton>(R.id.btnPararGravacao)
         btnPrevia = dialogView.findViewById<MaterialButton>(R.id.btnOuvirPrevia)
-        txtStatusAudio = dialogView.findViewById<TextView>(R.id.txtStatusAudio)
+        txtStatusAudio = null
         progressBar = dialogView.findViewById<ProgressBar>(R.id.progressUploadModal)
         val btnCancelar = dialogView.findViewById<View>(R.id.btnCancelarModal)
         btnSalvar = dialogView.findViewById<MaterialButton>(R.id.btnSalvarModal)
@@ -196,24 +195,25 @@ class ModalEdicaoBotao(
         spnAcaoPredefinida?.adapter = adapterDesenhos
 
         fun atualizarVisibilidadeModo(isPredefinido: Boolean) {
-            tilTituloBotao?.visibility = View.VISIBLE
-            etTitulo?.isEnabled = true
-            etTitulo?.isFocusable = true
-            etTitulo?.isFocusableInTouchMode = true
-            if (isPredefinido && !isEdicao) {
+            if (isPredefinido) {
+                tilTituloBotao?.visibility = View.GONE
                 containerAcaoPredefinida?.visibility = View.VISIBLE
                 btnGaleria?.visibility = View.VISIBLE
                 btnTirarFoto?.visibility = View.VISIBLE
-                btnDesenhosDrive?.visibility = View.VISIBLE
+                btnDesenhosDrive?.visibility = View.GONE
                 btnPadrao?.visibility = View.VISIBLE
                 btnAudioDispositivo?.visibility = View.VISIBLE
                 btnGravar?.visibility = View.VISIBLE
             } else {
+                tilTituloBotao?.visibility = View.VISIBLE
+                etTitulo?.isEnabled = true
+                etTitulo?.isFocusable = true
+                etTitulo?.isFocusableInTouchMode = true
                 containerAcaoPredefinida?.visibility = View.GONE
                 btnGaleria?.visibility = View.VISIBLE
                 btnTirarFoto?.visibility = View.VISIBLE
                 btnDesenhosDrive?.visibility = View.VISIBLE
-                btnPadrao?.visibility = View.VISIBLE
+                btnPadrao?.visibility = View.GONE
                 btnAudioDispositivo?.visibility = View.VISIBLE
                 btnGravar?.visibility = View.VISIBLE
             }
@@ -302,10 +302,30 @@ class ModalEdicaoBotao(
                 req.into(iv)
             }
 
-            // Edição pelo botão de lápis abre o modal de personalização completo
+            val prefsModo = activity.getSharedPreferences(CasaApplication.PREFS_NAME, Context.MODE_PRIVATE)
+            val modoPredefinidoSalvo = if (prefsModo.contains("botao_${itemExistente.id}_modo_predefinido")) {
+                prefsModo.getBoolean("botao_${itemExistente.id}_modo_predefinido", false)
+            } else {
+                itemExistente.isPredefined || CategoriaRepository.isAcaoPredefinida(itemExistente)
+            }
+            val desenhoMatch = CategoriaRepository.identificarDesenhoPredefinido(itemExistente)
+            val idxDesenho = if (desenhoMatch != null) {
+                desenhosDisponiveis.indexOfFirst { it.id.equals(desenhoMatch.id, ignoreCase = true) }
+            } else -1
+
             dialogView.findViewById<MaterialButton>(R.id.btnModoAcaoPredefinida)?.visibility = View.VISIBLE
-            toggleModoAcao?.check(R.id.btnModoAcaoPersonalizada)
-            atualizarVisibilidadeModo(false)
+            if (modoPredefinidoSalvo && idxDesenho != -1) {
+                desenhoSelecionado = desenhosDisponiveis[idxDesenho]
+                spnAcaoPredefinida?.setSelection(idxDesenho)
+                toggleModoAcao?.check(R.id.btnModoAcaoPredefinida)
+                atualizarVisibilidadeModo(true)
+            } else {
+                if (desenhosDisponiveis.isEmpty()) {
+                    dialogView.findViewById<MaterialButton>(R.id.btnModoAcaoPredefinida)?.isEnabled = false
+                }
+                toggleModoAcao?.check(R.id.btnModoAcaoPersonalizada)
+                atualizarVisibilidadeModo(false)
+            }
         } else {
             if (desenhosDisponiveis.isNotEmpty()) {
                 toggleModoAcao?.check(R.id.btnModoAcaoPredefinida)
@@ -333,14 +353,11 @@ class ModalEdicaoBotao(
                 val novoGenero = if (checkedId == R.id.btnAudioMasculino) GeneroAudio.MALE else GeneroAudio.FEMALE
                 if (novoGenero != generoSelecionado) {
                     alterouGeneroOuRotulo = true
-                    // Se o áudio existente não foi gravado agora pelo microfone, limpa cache do gênero anterior
                     if (uriAudioSelecionado == null && (arquivoAudioGravado == null || !arquivoAudioGravado!!.name.endsWith(".wav", true))) {
                         arquivoAudioGravado = null
-                        MidiaLocalHelper.limparAudiosAntigos(activity, idParaAudio)
                     }
                 }
                 generoSelecionado = novoGenero
-                MidiaLocalHelper.salvarGeneroBotao(activity, idParaAudio, generoSelecionado)
                 textToSpeech?.let { AudioPredefinidoHelper.aplicarConfiguracaoVoz(it, generoSelecionado) }
                 atualizarTextoStatusAudio()
                 tocarAudioAtual()
@@ -408,7 +425,7 @@ class ModalEdicaoBotao(
             SoundManager.dispararAudioCue(view)
             uriImagemSelecionada = null
             arquivoFotoCamera = null
-            MidiaLocalHelper.limparImagemLocal(activity, idParaAudio)
+            restaurouImagemPadrao = true
             if (desenhoSelecionado != null) {
                 imgPreview?.clearColorFilter()
                 imgPreview?.imageTintList = null
@@ -439,6 +456,7 @@ class ModalEdicaoBotao(
                 desenhoSelecionado = desenho
                 uriImagemSelecionada = null
                 arquivoFotoCamera = null
+                restaurouImagemPadrao = false
                 imgPreview?.clearColorFilter()
                 imgPreview?.imageTintList = null
                 imgPreview?.setImageResource(desenho.resId)
@@ -453,7 +471,8 @@ class ModalEdicaoBotao(
         }
 
         btnGravar?.setOnClickListener {
-            ModalGravadorAudio(activity, idParaAudio) { arquivoLocal ->
+            val idTempGravacao = "tmp_${idParaAudio}_${System.currentTimeMillis()}"
+            ModalGravadorAudio(activity, idTempGravacao) { arquivoLocal ->
                 arquivoAudioGravado = arquivoLocal
                 uriAudioSelecionado = null
                 txtStatusAudio?.text = "Voz gravada no dispositivo (${arquivoLocal.name})"
@@ -470,11 +489,6 @@ class ModalEdicaoBotao(
             tocarAudioAtual()
         }
 
-        dialogView.findViewById<View>(R.id.btnVoltarModal)?.setOnClickListener { view ->
-            SoundManager.dispararAudioCue(view)
-            fechar()
-        }
-
         btnCancelar?.setOnClickListener { view ->
             SoundManager.dispararAudioCue(view)
             fechar()
@@ -487,17 +501,9 @@ class ModalEdicaoBotao(
                 tituloPredefinido.isNotBlank() &&
                 !tituloDigitado.equals(tituloPredefinido, ignoreCase = true)
 
-            val temMidiaCustomizada = uriImagemSelecionada != null ||
-                arquivoFotoCamera != null ||
-                uriAudioSelecionado != null ||
-                (arquivoAudioGravado != null && arquivoAudioGravado!!.name.endsWith(".wav", true))
+            val isModoPredefinidoSelecionado = (toggleModoAcao?.checkedButtonId == R.id.btnModoAcaoPredefinida)
 
-            val isModoPredefinido = !isEdicao &&
-                !temMidiaCustomizada &&
-                !alterouTituloParaCustom &&
-                (toggleModoAcao?.checkedButtonId == R.id.btnModoAcaoPredefinida)
-
-            if (isModoPredefinido && desenhoSelecionado == null) {
+            if (isModoPredefinidoSelecionado && desenhoSelecionado == null) {
                 Toast.makeText(
                     activity,
                     "Nenhum botão predefinido disponível. Todos os botões predefinidos já estão em uso nas categorias.",
@@ -506,7 +512,7 @@ class ModalEdicaoBotao(
                 return@setOnClickListener
             }
 
-            val rotulo = if (isModoPredefinido && desenhoSelecionado != null) {
+            val rotulo = if (isModoPredefinidoSelecionado && desenhoSelecionado != null) {
                 desenhoSelecionado!!.titulo.split("/").first().trim()
             } else {
                 tituloDigitado.ifBlank { tituloPredefinido }
@@ -518,7 +524,7 @@ class ModalEdicaoBotao(
             }
 
             val desenhoEfetivo = desenhoSelecionado?.takeIf {
-                isModoPredefinido || (uriImagemSelecionada == null && arquivoFotoCamera == null)
+                isModoPredefinidoSelecionado || (uriImagemSelecionada == null && arquivoFotoCamera == null)
             }
 
             val botaoIdFinal = idParaAudio
@@ -584,6 +590,10 @@ class ModalEdicaoBotao(
             }
 
             MidiaLocalHelper.salvarGeneroBotao(activity, botaoId, generoSelecionado)
+            activity.getSharedPreferences(CasaApplication.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("botao_${botaoId}_modo_predefinido", isModoPredefinidoSelecionado)
+                .apply()
 
             fun persistirEConcluir() {
                 salvarComUploadEstrito(
@@ -632,6 +642,7 @@ class ModalEdicaoBotao(
         dialog = AlertDialog.Builder(activity)
             .setView(dialogView)
             .create()
+        DeviceUiAnimator.estilizarModalDialog(dialog)
 
         dialog?.setOnDismissListener {
             liberarRecursos()
@@ -685,19 +696,13 @@ class ModalEdicaoBotao(
     fun definirImagemPreview(uri: Uri, localFile: File? = null) {
         uriImagemSelecionada = uri
         desenhoSelecionado = null
-        val salvo = if (localFile != null && localFile.exists() && localFile.length() > 0) {
-            MidiaLocalHelper.salvarImagemLocalmente(activity, botaoIdAtivo, localFile) ?: localFile
-        } else {
-            MidiaLocalHelper.salvarImagemLocalmente(activity, botaoIdAtivo, uri)
-        }
-        if (salvo != null && salvo.exists()) {
-            arquivoFotoCamera = salvo
-        }
+        restaurouImagemPadrao = false
+        arquivoFotoCamera = localFile?.takeIf { it.exists() && it.length() > 0 }
         imgPreview?.let { iv ->
             iv.clearColorFilter()
             iv.imageTintList = null
             iv.visibility = View.VISIBLE
-            val imageSource: Any = if (salvo != null && salvo.exists()) salvo else uri
+            val imageSource: Any = arquivoFotoCamera ?: uri
             val req = Glide.with(activity)
                 .load(imageSource)
                 .diskCacheStrategy(DiskCacheStrategy.NONE)
@@ -738,6 +743,9 @@ class ModalEdicaoBotao(
         val localFile = if (isPredefined) {
             null
         } else {
+            if (restaurouImagemPadrao) {
+                MidiaLocalHelper.limparImagemLocal(activity, botaoId)
+            }
             when {
                 arquivoFotoCamera != null && arquivoFotoCamera!!.exists() && arquivoFotoCamera!!.length() > 0 -> {
                     MidiaLocalHelper.salvarImagemLocalmente(activity, botaoId, arquivoFotoCamera!!) ?: arquivoFotoCamera
@@ -747,6 +755,9 @@ class ModalEdicaoBotao(
                 }
                 desenhoSelecionado != null -> {
                     MidiaLocalHelper.salvarImagemLocalmente(activity, botaoId, desenhoSelecionado!!.resId)
+                }
+                restaurouImagemPadrao -> {
+                    null
                 }
                 else -> {
                     MidiaLocalHelper.obterArquivoLocal(activity, botaoId)
@@ -792,10 +803,10 @@ class ModalEdicaoBotao(
             rotulo = rotulo,
             significado = rotulo,
             imagem = finalImg?.ifBlank { null },
-            imagem_id = (desenhoSelecionado?.id ?: finalImg)?.ifBlank { null },
+            imagem_id = null,
             imageUrl = if (isPredefined) desenhoSelecionado?.driveUrl else finalImg?.ifBlank { null },
             audio = finalAudio?.ifBlank { null },
-            audio_id = finalAudio?.ifBlank { null },
+            audio_id = null,
             audioUrl = finalAudio?.ifBlank { null },
             tipo_audio = if (generoSelecionado == GeneroAudio.MALE) "masculino" else "feminino",
             localPath = localPath,
@@ -826,49 +837,40 @@ class ModalEdicaoBotao(
         val storageRefAudio = storage.reference.child("categorias/audios/$botaoId.m4a")
 
         fun sincronizarNoFirestore(urlImgRemota: String, urlAudioRemota: String) {
-            val dadosAtualizados = hashMapOf<String, Any>(
-                "id" to botaoId,
-                "rotulo" to rotulo,
-                "nome" to rotulo,
-                "significado" to rotulo,
-                "categoria_id" to categoriaId,
-                "owner_uid" to currentUserId,
-                "ordem" to ordem,
-                "defaultGender" to generoSelecionado.name,
-                "tipo_audio" to (if (generoSelecionado == GeneroAudio.MALE) "masculino" else "feminino"),
-                "imageUrl" to urlImgRemota,
-                "imageUri" to urlImgRemota,
-                "imagem" to urlImgRemota,
-                "imagem_id" to urlImgRemota,
-                "localPath" to (localPath ?: ""),
-                "audioUrl" to urlAudioRemota,
-                "audioPath" to (localAudioFile?.absolutePath ?: urlAudioRemota),
-                "audio" to urlAudioRemota,
-                "audio_id" to urlAudioRemota
-            )
-
-            firestore.collection("categoria_botao").document(botaoId).set(dadosAtualizados)
-                .addOnSuccessListener {
-                    if (categoriaId.isNotBlank()) {
-                        firestore.collection("usuarios").document(currentUserId)
-                            .collection("categorias").document(categoriaId)
-                            .get().addOnSuccessListener { docSnap ->
-                                val cat = docSnap.toObject(Categoria::class.java)
-                                if (cat != null) {
-                                    val idx = cat.botoes.indexOfFirst { it.id == botaoId }
-                                    if (idx >= 0) {
-                                        cat.botoes[idx] = itemFinal
-                                    } else {
-                                        cat.botoes.add(itemFinal)
-                                    }
-                                    firestore.collection("usuarios").document(currentUserId)
-                                        .collection("categorias").document(categoriaId).set(cat)
-                                        .addOnFailureListener { /* Tolerante */ }
+            if (categoriaId.isNotBlank()) {
+                firestore.collection("usuarios").document(currentUserId)
+                    .collection("categorias").document(categoriaId)
+                    .get().addOnSuccessListener { docSnap ->
+                        val cat = docSnap.toObject(Categoria::class.java)
+                        if (cat != null) {
+                            val idx = cat.botoes.indexOfFirst { it.id == botaoId }
+                            if (idx >= 0) {
+                                // Preserva campos fast-path existentes se a mídia não foi alterada
+                                val antigo = cat.botoes[idx]
+                                val mudouImg = arquivoFotoCamera != null || uriImagemSelecionada != null || desenhoSelecionado != null || restaurouImagemPadrao
+                                val mudouAudio = arquivoAudioGravado != null || uriAudioSelecionado != null || alterouGeneroOuRotulo
+                                if (!mudouImg) {
+                                    itemFinal.imagem_id = antigo.imagem_id
+                                    itemFinal.imagem_sha = antigo.imagem_sha
+                                    itemFinal.imagem_arquivo = antigo.imagem_arquivo
+                                    itemFinal.imagem_blocos = antigo.imagem_blocos
                                 }
-                            }.addOnFailureListener { /* Tolerante */ }
-                    }
-                }
-                .addOnFailureListener { /* Tolerante */ }
+                                if (!mudouAudio) {
+                                    itemFinal.audio_id = antigo.audio_id
+                                    itemFinal.audio_sha = antigo.audio_sha
+                                    itemFinal.audio_arquivo = antigo.audio_arquivo
+                                    itemFinal.audio_blocos = antigo.audio_blocos
+                                }
+                                cat.botoes[idx] = itemFinal
+                            } else {
+                                cat.botoes.add(itemFinal)
+                            }
+                            firestore.collection("usuarios").document(currentUserId)
+                                .collection("categorias").document(categoriaId).set(cat)
+                                .addOnFailureListener { /* Tolerante */ }
+                        }
+                    }.addOnFailureListener { /* Tolerante */ }
+            }
         }
 
         fun uploadAudioNuvem(urlImg: String) {

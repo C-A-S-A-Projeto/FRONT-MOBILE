@@ -251,17 +251,32 @@ class HomeActivity : BaseDrawerActivity() {
                         }
                     }
 
+                    btnDesvincular?.text = "Desvincular dispositivo"
                     btnDesvincular?.setOnClickListener {
                         AlertDialog.Builder(this@HomeActivity)
-                            .setTitle("Desvincular Aparelho")
-                            .setMessage("Deseja desconectar o aparelho '${disp.nome}' (${disp.mac}) da sua conta?")
-                            .setPositiveButton("Sim, Desvincular") { d, _ ->
+                            .setTitle("Desvincular dispositivo")
+                            .setMessage("Deseja desvincular o dispositivo '${disp.nome}' (${disp.mac}) da sua conta? As chaves locais e o vínculo na nuvem serão removidos.")
+                            .setPositiveButton("Desvincular") { d, _ ->
                                 d.dismiss()
                                 lifecycleScope.launch {
-                                    dispositivoService.removerDispositivo(disp.mac, userId)
-                                    Toast.makeText(this@HomeActivity, "Aparelho desvinculado.", Toast.LENGTH_SHORT).show()
-                                    atualizarDadosModal()
-                                    carregarStatusDispositivoPrincipal(userId)
+                                    val res = dispositivoService.removerDispositivo(disp.mac, userId)
+                                    if (res.isSuccess) {
+                                        macMonitorado?.let { oldMac ->
+                                            syncListener?.let { triggerService.removerMonitoramento(oldMac, it) }
+                                        }
+                                        macMonitorado = null
+                                        syncListener = null
+                                        dispositivoPrincipalAtual = null
+                                        Toast.makeText(this@HomeActivity, "Dispositivo desvinculado com sucesso.", Toast.LENGTH_SHORT).show()
+                                        atualizarDadosModal()
+                                        carregarStatusDispositivoPrincipal(userId)
+                                    } else {
+                                        Toast.makeText(
+                                            this@HomeActivity,
+                                            "Erro ao desvincular: ${res.exceptionOrNull()?.message ?: "tente novamente."}",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
                                 }
                             }
                             .setNegativeButton("Cancelar", null)

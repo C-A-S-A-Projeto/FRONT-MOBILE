@@ -17,6 +17,7 @@ import fatec.labweb.projetocasa.R
 import fatec.labweb.projetocasa.model.Categoria
 import fatec.labweb.projetocasa.model.CategoriaItem
 import fatec.labweb.projetocasa.model.DesenhoBotao
+import fatec.labweb.projetocasa.util.DeviceUiAnimator
 import fatec.labweb.projetocasa.util.MidiaLocalHelper
 import fatec.labweb.projetocasa.util.SoundManager
 import java.io.File
@@ -179,6 +180,9 @@ class CategoriaAdapter(
             glideReq.into(imgIconeBotao)
 
             // 2. Ouvinte de clique para reprodução de áudio com emissão de audio cue
+            DeviceUiAnimator.aplicarHoverEToqueIcone(btnTocarAudio)
+            DeviceUiAnimator.aplicarHoverEToqueIcone(btnEditar)
+            DeviceUiAnimator.aplicarHoverEToqueIcone(btnExcluir)
             btnTocarAudio?.setOnClickListener { view ->
                 view.isSoundEffectsEnabled = true
                 view.playSoundEffect(SoundEffectConstants.CLICK)
@@ -391,6 +395,9 @@ class CategoriaBotaoAdapter(
             }
 
             // 4. Ícone de editar (lápis)
+            DeviceUiAnimator.aplicarHoverEToqueIcone(btnTocarAudio)
+            DeviceUiAnimator.aplicarHoverEToqueIcone(btnEditar)
+            DeviceUiAnimator.aplicarHoverEToqueIcone(btnExcluir)
             btnEditar.setOnClickListener { view ->
                 view.isSoundEffectsEnabled = true
                 view.playSoundEffect(SoundEffectConstants.CLICK)
