@@ -1,8 +1,11 @@
 package fatec.labweb.projetocasa.view
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.os.Build
 import android.os.Bundle
 import android.view.MenuItem
 import android.view.View
@@ -14,6 +17,7 @@ import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
@@ -26,8 +30,11 @@ import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.navigation.NavigationView
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.ListenerRegistration
 import fatec.labweb.projetocasa.CasaApplication
 import fatec.labweb.projetocasa.R
+import fatec.labweb.projetocasa.model.DadosDispositivo
+import fatec.labweb.projetocasa.service.NotificacaoMonitor
 import fatec.labweb.projetocasa.util.MidiaLocalHelper
 import fatec.labweb.projetocasa.util.SoundManager
 import java.io.File
@@ -48,6 +55,16 @@ abstract class BaseDrawerActivity : AppCompatActivity() {
     private lateinit var tvInitial: TextView
     private lateinit var imgAvatar: ImageView
     private lateinit var tvUserName: TextView
+
+    private var badgeNotifListener: ListenerRegistration? = null
+    private var badgeDispListener: ListenerRegistration? = null
+    private var temNotifNaoLida: Boolean = false
+    private var temAlertaHardware: Boolean = false
+
+    companion object {
+        private const val REQ_POST_NOTIFICATIONS = 9001
+        private const val KEY_PERMISSAO_NOTIF_SOLICITADA = "permissao_notif_solicitada"
+    }
 
     abstract fun getContentLayoutId(): Int
     abstract fun getCurrentMenuItemId(): Int
@@ -78,6 +95,20 @@ abstract class BaseDrawerActivity : AppCompatActivity() {
         loadUser()
         setupBackPressHandler()
         setupNotificationButton()
+        solicitarPermissaoNotificacaoSeNecessario()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        iniciarObservadorBadgeNotificacoes()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        badgeNotifListener?.remove()
+        badgeNotifListener = null
+        badgeDispListener?.remove()
+        badgeDispListener = null
     }
 
     override fun onResume() {
@@ -224,6 +255,69 @@ abstract class BaseDrawerActivity : AppCompatActivity() {
         }
     }
 
+    private fun iniciarObservadorBadgeNotificacoes() {
+        val uid = FirebaseAuth.getInstance().currentUser?.uid ?: return
+        val db = FirebaseFirestore.getInstance()
+
+        badgeNotifListener?.remove()
+        badgeNotifListener = db.collection("usuarios").document(uid)
+            .collection("notificacoes")
+            .whereEqualTo("lida", false)
+            .addSnapshotListener { snapshots, error ->
+                if (error != null) return@addSnapshotListener
+                temNotifNaoLida = snapshots != null && !snapshots.isEmpty
+                atualizarVisibilidadeBadgeNotificacao()
+            }
+
+        badgeDispListener?.remove()
+        badgeDispListener = db.collection("dispositivos")
+            .whereEqualTo("owner_uid", uid)
+            .addSnapshotListener { snapshots, error ->
+                if (error != null || snapshots == null) return@addSnapshotListener
+                val dispositivos = snapshots.documents.mapNotNull { doc ->
+                    try {
+                        doc.toObject(DadosDispositivo::class.java)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                val alertas = NotificacaoMonitor.avaliarDispositivos(
+                    context = this,
+                    dispositivos = dispositivos,
+                    dispararAlertaLocal = true
+                )
+                temAlertaHardware = alertas.any { it.isAlertaCritico || it.severidade == fatec.labweb.projetocasa.model.Notificacao.SEVERIDADE_AVISO }
+                atualizarVisibilidadeBadgeNotificacao()
+            }
+    }
+
+    private fun atualizarVisibilidadeBadgeNotificacao() {
+        val dot = findViewById<View>(R.id.notificationBadgeDot)
+            ?: findViewById<View>(R.id.toolbar)?.findViewById(R.id.notificationBadgeDot)
+        dot?.visibility = if (temNotifNaoLida || temAlertaHardware) View.VISIBLE else View.GONE
+    }
+
+    private fun solicitarPermissaoNotificacaoSeNecessario() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val prefs = getSharedPreferences(CasaApplication.PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(CasaApplication.KEY_NOTIFICACOES, true)) return
+        if (prefs.getBoolean(KEY_PERMISSAO_NOTIF_SOLICITADA, false)) return
+
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!granted) {
+            prefs.edit().putBoolean(KEY_PERMISSAO_NOTIF_SOLICITADA, true).apply()
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQ_POST_NOTIFICATIONS
+            )
+        }
+    }
+
     private fun highlightCurrentMenuItem() {
         val headerView = navView.getHeaderView(0) ?: return
         val currentId = getCurrentMenuItemId()
@@ -342,18 +436,20 @@ abstract class BaseDrawerActivity : AppCompatActivity() {
         if (!nomeLocal.isNullOrBlank()) {
             mostrarNome(nomeLocal)
         }
+        tvInitial.visibility = View.GONE
+        imgAvatar.visibility = View.VISIBLE
         if (avatarLocal != null && avatarLocal.exists()) {
-            tvInitial.visibility = View.GONE
-            imgAvatar.visibility = View.VISIBLE
             Glide.with(this)
                 .load(avatarLocal)
                 .diskCacheStrategy(DiskCacheStrategy.NONE)
                 .skipMemoryCache(true)
                 .signature(ObjectKey("${avatarLocal.absolutePath}_${avatarLocal.lastModified()}"))
                 .circleCrop()
-                .placeholder(R.drawable.bg_circle_placeholder)
-                .error(R.drawable.bg_circle_placeholder)
+                .placeholder(R.drawable.ic_profile_placeholder)
+                .error(R.drawable.ic_profile_placeholder)
                 .into(imgAvatar)
+        } else {
+            imgAvatar.setImageResource(R.drawable.ic_profile_placeholder)
         }
 
         FirebaseFirestore.getInstance().collection("usuarios").document(user.uid).get()
@@ -366,48 +462,46 @@ abstract class BaseDrawerActivity : AppCompatActivity() {
                     ?: user.photoUrl?.toString()
 
                 val localAtual = MidiaLocalHelper.obterPerfilLocal(this)
+                tvInitial.visibility = View.GONE
+                imgAvatar.visibility = View.VISIBLE
                 if (localAtual != null && localAtual.exists()) {
-                    tvInitial.visibility = View.GONE
-                    imgAvatar.visibility = View.VISIBLE
                     Glide.with(this)
                         .load(localAtual)
                         .diskCacheStrategy(DiskCacheStrategy.NONE)
                         .skipMemoryCache(true)
                         .signature(ObjectKey("${localAtual.absolutePath}_${localAtual.lastModified()}"))
                         .circleCrop()
-                        .placeholder(R.drawable.bg_circle_placeholder)
-                        .error(R.drawable.bg_circle_placeholder)
+                        .placeholder(R.drawable.ic_profile_placeholder)
+                        .error(R.drawable.ic_profile_placeholder)
                         .into(imgAvatar)
                 } else if (!fotoUrlFirestore.isNullOrBlank()) {
-                    tvInitial.visibility = View.GONE
-                    imgAvatar.visibility = View.VISIBLE
                     Glide.with(this)
                         .load(fotoUrlFirestore)
                         .circleCrop()
-                        .placeholder(R.drawable.bg_circle_placeholder)
-                        .error(R.drawable.bg_circle_placeholder)
+                        .placeholder(R.drawable.ic_profile_placeholder)
+                        .error(R.drawable.ic_profile_placeholder)
                         .into(imgAvatar)
                 } else {
-                    tvInitial.visibility = View.VISIBLE
-                    imgAvatar.visibility = View.GONE
+                    imgAvatar.setImageResource(R.drawable.ic_profile_placeholder)
                 }
             }
             .addOnFailureListener {
                 mostrarNome(nomeLocal ?: user.displayName ?: "Usuário")
                 val localAtual = MidiaLocalHelper.obterPerfilLocal(this)
+                tvInitial.visibility = View.GONE
+                imgAvatar.visibility = View.VISIBLE
                 if (localAtual != null && localAtual.exists()) {
-                    tvInitial.visibility = View.GONE
-                    imgAvatar.visibility = View.VISIBLE
                     Glide.with(this)
                         .load(localAtual)
                         .diskCacheStrategy(DiskCacheStrategy.NONE)
                         .skipMemoryCache(true)
                         .signature(ObjectKey("${localAtual.absolutePath}_${localAtual.lastModified()}"))
                         .circleCrop()
+                        .placeholder(R.drawable.ic_profile_placeholder)
+                        .error(R.drawable.ic_profile_placeholder)
                         .into(imgAvatar)
                 } else {
-                    tvInitial.visibility = View.VISIBLE
-                    imgAvatar.visibility = View.GONE
+                    imgAvatar.setImageResource(R.drawable.ic_profile_placeholder)
                 }
             }
     }

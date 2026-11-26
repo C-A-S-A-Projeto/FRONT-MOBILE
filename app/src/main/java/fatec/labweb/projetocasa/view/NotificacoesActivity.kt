@@ -3,7 +3,6 @@ package fatec.labweb.projetocasa.view
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.os.Bundle
-import android.view.MenuItem
 import android.view.View
 import android.widget.ImageView
 import android.widget.ProgressBar
@@ -13,6 +12,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
+import com.google.android.material.chip.ChipGroup
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
@@ -21,16 +21,16 @@ import fatec.labweb.projetocasa.R
 import fatec.labweb.projetocasa.adapter.NotificacoesAdapter
 import fatec.labweb.projetocasa.model.DadosDispositivo
 import fatec.labweb.projetocasa.model.Notificacao
+import fatec.labweb.projetocasa.service.NotificacaoMonitor
 import fatec.labweb.projetocasa.util.SoundManager
 import java.text.SimpleDateFormat
-import java.util.Date
+import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
 
 /**
- * NotificacoesActivity: Tela de Notificações em Tempo Real com SnapshotListeners do Firestore.
- * Escuta continuamente /usuarios/{uid}/notificacoes, /dispositivos e /usuarios/{uid}/acionamentos,
- * exibindo alertas visuais claros para status do dispositivo, bateria e novas interações.
+ * NotificacoesActivity: Central de Notificações em Tempo Real focada em saúde do hardware,
+ * bateria, conectividade Wi-Fi, ciclo de vida de pareamento e resumo diário consolidado.
  */
 class NotificacoesActivity : BaseDrawerActivity() {
 
@@ -46,6 +46,7 @@ class NotificacoesActivity : BaseDrawerActivity() {
     private lateinit var layoutSemNotificacoes: View
     private lateinit var btnFechar: MaterialButton
     private lateinit var btnLimpar: MaterialButton
+    private lateinit var chipGroupFiltro: ChipGroup
 
     // Views do Card de Status do Dispositivo
     private lateinit var cardStatusDispositivo: MaterialCardView
@@ -61,8 +62,9 @@ class NotificacoesActivity : BaseDrawerActivity() {
 
     // Cache local de listas em tempo real
     private var notificacoesFirestore = mutableListOf<Notificacao>()
-    private var notificacoesAcionamentos = mutableListOf<Notificacao>()
     private var notificacoesDispositivo = mutableListOf<Notificacao>()
+    private var resumoAtividadeHoje: Notificacao? = null
+    private var filtroAtual: String = "todas"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -84,6 +86,7 @@ class NotificacoesActivity : BaseDrawerActivity() {
         layoutSemNotificacoes = findViewById(R.id.layoutSemNotificacoes)
         btnFechar = findViewById(R.id.btnFecharNotificacoes)
         btnLimpar = findViewById(R.id.btnLimparNotificacoes)
+        chipGroupFiltro = findViewById(R.id.chipGroupFiltroNotificacoes)
 
         cardStatusDispositivo = findViewById(R.id.cardStatusDispositivo)
         dotStatusDispositivo = findViewById(R.id.dotStatusDispositivo)
@@ -96,7 +99,11 @@ class NotificacoesActivity : BaseDrawerActivity() {
         adapter = NotificacoesAdapter(
             itens = emptyList(),
             onItemClick = { notif ->
-                marcarNotificacaoComoLida(notif)
+                if (notif.tipo == Notificacao.TIPO_RESUMO_ATIVIDADE) {
+                    navigateTo(HistoricoActivity::class.java)
+                } else {
+                    marcarNotificacaoComoLida(notif)
+                }
             },
             onExcluirClick = { notif ->
                 excluirNotificacao(notif)
@@ -116,11 +123,22 @@ class NotificacoesActivity : BaseDrawerActivity() {
             SoundManager.dispararAudioCue(view)
             limparTodasNotificacoes()
         }
+
+        chipGroupFiltro.setOnCheckedStateChangeListener { _, checkedIds ->
+            val selectedId = checkedIds.firstOrNull() ?: R.id.chipFiltroTodas
+            filtroAtual = when (selectedId) {
+                R.id.chipFiltroAlertas -> "alertas"
+                R.id.chipFiltroDispositivo -> "dispositivo"
+                R.id.chipFiltroSistema -> "sistema"
+                else -> "todas"
+            }
+            consolidarEAtualizarLista()
+        }
     }
 
     /**
-     * Inicia ouvintes em tempo real (addSnapshotListener) para a coleção de notificações,
-     * status do hardware conectado e acionamentos de botões.
+     * Inicia ouvintes em tempo real para notificações persistidas, saúde dos dispositivos
+     * e resumo diário consolidado de acionamentos (sem poluir a lista com toques individuais).
      */
     private fun iniciarObservadoresEmTempoReal() {
         val userId = auth.currentUser?.uid
@@ -131,14 +149,12 @@ class NotificacoesActivity : BaseDrawerActivity() {
 
         progressBar.visibility = View.VISIBLE
 
-        // 1. Escuta em Tempo Real: /usuarios/{uid}/notificacoes
+        // 1. Notificações persistidas: /usuarios/{uid}/notificacoes
         listenerNotificacoes = db.collection("usuarios").document(userId)
             .collection("notificacoes")
             .addSnapshotListener { snapshots, error ->
                 progressBar.visibility = View.GONE
-                if (error != null) {
-                    return@addSnapshotListener
-                }
+                if (error != null) return@addSnapshotListener
 
                 val lista = mutableListOf<Notificacao>()
                 if (snapshots != null) {
@@ -147,7 +163,11 @@ class NotificacoesActivity : BaseDrawerActivity() {
                             val notif = doc.toObject(Notificacao::class.java).apply {
                                 id = doc.id
                             }
-                            lista.add(notif)
+                            // Ignora eventuais registros legados de acionamento individual na coleção
+                            val tipoLower = notif.tipo.lowercase(Locale.ROOT)
+                            if (tipoLower !in setOf("clique", "interacao", "acionamento")) {
+                                lista.add(notif)
+                            }
                         } catch (_: Exception) {}
                     }
                 }
@@ -155,131 +175,154 @@ class NotificacoesActivity : BaseDrawerActivity() {
                 consolidarEAtualizarLista()
             }
 
-        // 2. Escuta em Tempo Real: /dispositivos (onde owner_uid == userId)
+        // 2. Saúde de todos os dispositivos vinculados: /dispositivos (owner_uid == userId)
         listenerDispositivos = db.collection("dispositivos")
             .whereEqualTo("owner_uid", userId)
             .addSnapshotListener { snapshots, error ->
                 if (error != null || snapshots == null) return@addSnapshotListener
 
-                val novosAlertasDispositivo = mutableListOf<Notificacao>()
-                if (!snapshots.isEmpty) {
-                    val doc = snapshots.documents[0]
-                    val disp = doc.toObject(DadosDispositivo::class.java)
-                    if (disp != null) {
-                        atualizarCardDispositivo(disp)
-
-                        // Alerta visual de dispositivo online / conectado baseado no timestamp de sincronização
-                        val isOnline = disp.isOnline
-                        val statusTxt = if (isOnline) "conectado" else "desconectado"
-                        val nivelBateria = disp.nivelBateria.coerceIn(0, 100)
-
-                        novosAlertasDispositivo.add(
-                            Notificacao(
-                                id = "disp_${disp.id.ifBlank { disp.mac }}",
-                                titulo = "Dispositivo ${disp.nome.ifBlank { "C.A.S.A." }} $statusTxt",
-                                mensagem = "Status: ${if (isOnline) "Operacional (Online)" else "Aguardando Conexão"} • Bateria: $nivelBateria%",
-                                data = if (disp.ultimoClique > 0L) disp.ultimoClique else System.currentTimeMillis(),
-                                tipo = if (nivelBateria <= 20) "bateria" else "dispositivo",
-                                dispositivoId = disp.mac,
-                                nivelBateria = nivelBateria,
-                                statusOnline = isOnline
-                            )
-                        )
+                val dispositivos = snapshots.documents.mapNotNull { doc ->
+                    try {
+                        doc.toObject(DadosDispositivo::class.java)?.let { d ->
+                            if (d.id.isBlank()) d.copy(id = doc.id) else d
+                        }
+                    } catch (_: Exception) {
+                        null
                     }
+                }
+
+                if (dispositivos.isNotEmpty()) {
+                    atualizarCardDispositivos(dispositivos)
                 } else {
                     cardStatusDispositivo.visibility = View.GONE
                 }
-                notificacoesDispositivo = novosAlertasDispositivo
+
+                notificacoesDispositivo = NotificacaoMonitor.avaliarDispositivos(
+                    context = this,
+                    dispositivos = dispositivos,
+                    dispararAlertaLocal = true
+                ).toMutableList()
                 consolidarEAtualizarLista()
             }
 
-        // 3. Escuta em Tempo Real: /usuarios/{uid}/acionamentos (interações em tempo real)
+        // 3. Resumo diário consolidado (no máximo 1 card clicável para o Histórico)
         listenerAcionamentos = db.collection("usuarios").document(userId)
             .collection("acionamentos")
             .orderBy("acionado_em", Query.Direction.DESCENDING)
-            .limit(15)
+            .limit(50)
             .addSnapshotListener { snapshots, error ->
                 if (error != null || snapshots == null) return@addSnapshotListener
 
-                val novosAcionamentos = mutableListOf<Notificacao>()
+                val inicioDiaMillis = Calendar.getInstance().apply {
+                    set(Calendar.HOUR_OF_DAY, 0)
+                    set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }.timeInMillis
+
+                var totalHoje = 0
+                var ultimoBotao = ""
+                var ultimaCategoria = ""
+                var ultimoTimestamp = 0L
+
                 for (doc in snapshots) {
-                    val botaoNome = doc.getString("botao_nome") ?: "Botão"
-                    val categoriaNome = doc.getString("categoria_nome") ?: "Geral"
                     val acionadoEm = doc.getString("acionado_em") ?: ""
-                    val origem = doc.getString("origem") ?: "dispositivo"
-                    val dispMac = doc.getString("dispositivo") ?: ""
-
                     val dataMillis = parseIsoParaMillis(acionadoEm)
-
-                    novosAcionamentos.add(
-                        Notificacao(
-                            id = "acionamento_${doc.id}",
-                            titulo = "Novo acionamento: $botaoNome",
-                            mensagem = "Categoria: $categoriaNome • Origem: ${if (origem == "app") "App" else "Dispositivo C.A.S.A."}",
-                            data = dataMillis,
-                            tipo = "interacao",
-                            dispositivoId = dispMac
-                        )
-                    )
+                    if (dataMillis >= inicioDiaMillis) {
+                        totalHoje++
+                        if (ultimoTimestamp == 0L) {
+                            ultimoBotao = doc.getString("botao_nome") ?: "Botão"
+                            ultimaCategoria = doc.getString("categoria_nome") ?: "Geral"
+                            ultimoTimestamp = dataMillis
+                        }
+                    }
                 }
-                notificacoesAcionamentos = novosAcionamentos
+
+                resumoAtividadeHoje = if (totalHoje > 0) {
+                    val plural = if (totalHoje == 1) "acionamento" else "acionamentos"
+                    Notificacao(
+                        id = "resumo_atividade_hoje",
+                        titulo = "Atividade hoje: $totalHoje $plural",
+                        mensagem = "Último: $ultimoBotao ($ultimaCategoria) • Toque para abrir o Histórico completo.",
+                        data = ultimoTimestamp,
+                        lida = true,
+                        tipo = Notificacao.TIPO_RESUMO_ATIVIDADE,
+                        severidade = Notificacao.SEVERIDADE_INFO,
+                        persistente = true
+                    )
+                } else {
+                    null
+                }
                 consolidarEAtualizarLista()
             }
     }
 
     /**
-     * Mescla e consolida as notificações recebidas em tempo real das três fontes,
-     * ordenando da mais recente para a mais antiga.
+     * Mescla alertas de hardware, notificações persistidas e o card único de resumo diário,
+     * aplicando o filtro selecionado e priorizando alertas críticos no topo.
      */
     private fun consolidarEAtualizarLista() {
         val mapaConsolidado = LinkedHashMap<String, Notificacao>()
 
-        // 1. Notificações do Firestore
-        for (item in notificacoesFirestore) {
-            mapaConsolidado[item.id] = item
-        }
-
-        // 2. Alertas de Dispositivo
         for (item in notificacoesDispositivo) {
             mapaConsolidado[item.id] = item
         }
-
-        // 3. Interações em tempo real (Acionamentos)
-        for (item in notificacoesAcionamentos) {
+        for (item in notificacoesFirestore) {
             mapaConsolidado[item.id] = item
         }
+        resumoAtividadeHoje?.let { resumo ->
+            mapaConsolidado[resumo.id] = resumo
+        }
 
-        val listaFinal = mapaConsolidado.values.sortedByDescending { it.timestampMillis }
+        val filtrada = mapaConsolidado.values.filter { notif ->
+            filtroAtual == "todas" || notif.categoriaFiltro == filtroAtual
+        }
+
+        val listaFinal = filtrada.sortedWith(
+            compareByDescending<Notificacao> { it.isAlertaCritico }
+                .thenByDescending { it.timestampMillis }
+        )
 
         adapter.atualizarLista(listaFinal)
 
         val vazia = listaFinal.isEmpty()
         layoutSemNotificacoes.visibility = if (vazia) View.VISIBLE else View.GONE
         rvNotificacoes.visibility = if (vazia) View.GONE else View.VISIBLE
-        btnLimpar.visibility = if (vazia) View.GONE else View.VISIBLE
+        btnLimpar.visibility = if (notificacoesFirestore.isNotEmpty()) View.VISIBLE else View.GONE
     }
 
-    private fun atualizarCardDispositivo(disp: DadosDispositivo) {
+    private fun atualizarCardDispositivos(dispositivos: List<DadosDispositivo>) {
         cardStatusDispositivo.visibility = View.VISIBLE
-        val isOnline = disp.isOnline
-        val bateria = disp.nivelBateria.coerceIn(0, 100)
 
-        if (isOnline) {
-            txtStatusDispositivoTitulo.text = "Dispositivo Conectado"
+        val total = dispositivos.size
+        val onlineList = dispositivos.filter { it.isOnline }
+        val principal = dispositivos.firstOrNull { !it.isOnline || it.bateriaEfetiva <= NotificacaoMonitor.BATERIA_BAIXA_LIMITE }
+            ?: dispositivos.first()
+
+        val bateria = principal.bateriaEfetiva.coerceIn(0, 100)
+        val todosOnline = onlineList.size == total
+
+        if (todosOnline) {
+            txtStatusDispositivoTitulo.text = if (total == 1) "Dispositivo Conectado" else "$total Dispositivos Conectados"
             dotStatusDispositivo.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#10B981"))
             cardStatusDispositivo.setCardBackgroundColor(Color.parseColor("#1E3A8A"))
         } else {
-            txtStatusDispositivoTitulo.text = "Dispositivo Desconectado"
+            txtStatusDispositivoTitulo.text = if (total == 1) {
+                "Dispositivo Desconectado"
+            } else {
+                "${total - onlineList.size} de $total Dispositivo(s) Offline"
+            }
             dotStatusDispositivo.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#EF4444"))
             cardStatusDispositivo.setCardBackgroundColor(Color.parseColor("#374151"))
         }
 
-        val nomeDisp = disp.nome.ifBlank { "Dispositivo C.A.S.A." }
-        txtStatusDispositivoDetalhe.text = "$nomeDisp • Bateria: $bateria% • ${if (isOnline) "Online" else "Offline"}"
+        val nomeDisp = principal.nome.ifBlank { "Dispositivo C.A.S.A." }
+        val statusTexto = if (principal.isOnline) "Online" else "Offline"
+        txtStatusDispositivoDetalhe.text = "$nomeDisp • Bateria: $bateria% • $statusTexto"
 
         val corBateria = when {
-            bateria > 50 -> Color.parseColor("#10B981")
-            bateria > 20 -> Color.parseColor("#F59E0B")
+            bateria > NotificacaoMonitor.BATERIA_BAIXA_LIMITE -> Color.parseColor("#10B981")
+            bateria > NotificacaoMonitor.BATERIA_CRITICA_LIMITE -> Color.parseColor("#F59E0B")
             else -> Color.parseColor("#EF4444")
         }
         imgIconeBateria.imageTintList = ColorStateList.valueOf(corBateria)
@@ -287,7 +330,7 @@ class NotificacoesActivity : BaseDrawerActivity() {
 
     private fun marcarNotificacaoComoLida(notificacao: Notificacao) {
         val userId = auth.currentUser?.uid ?: return
-        if (notificacao.id.startsWith("acionamento_") || notificacao.id.startsWith("disp_")) return
+        if (notificacao.persistente) return
 
         db.collection("usuarios").document(userId)
             .collection("notificacoes").document(notificacao.id)
@@ -296,15 +339,17 @@ class NotificacoesActivity : BaseDrawerActivity() {
     }
 
     private fun excluirNotificacao(notificacao: Notificacao) {
+        if (notificacao.persistente) return
         adapter.removerNotificacao(notificacao.id)
+        notificacoesFirestore.removeAll { it.id == notificacao.id }
         val userId = auth.currentUser?.uid ?: return
 
-        if (!notificacao.id.startsWith("acionamento_") && !notificacao.id.startsWith("disp_")) {
-            db.collection("usuarios").document(userId)
-                .collection("notificacoes").document(notificacao.id)
-                .delete()
-                .addOnFailureListener { /* Regras Firestore v2 */ }
-        }
+        db.collection("usuarios").document(userId)
+            .collection("notificacoes").document(notificacao.id)
+            .delete()
+            .addOnFailureListener { /* Regras Firestore v2 */ }
+
+        btnLimpar.visibility = if (notificacoesFirestore.isNotEmpty()) View.VISIBLE else View.GONE
         Toast.makeText(this, "Notificação removida", Toast.LENGTH_SHORT).show()
     }
 
@@ -318,9 +363,8 @@ class NotificacoesActivity : BaseDrawerActivity() {
             }
         }
         notificacoesFirestore.clear()
-        notificacoesAcionamentos.clear()
         consolidarEAtualizarLista()
-        Toast.makeText(this, "Todas as notificações foram limpas", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Avisos dispensáveis limpos", Toast.LENGTH_SHORT).show()
     }
 
     private fun removerListeners() {
@@ -333,48 +377,57 @@ class NotificacoesActivity : BaseDrawerActivity() {
     }
 
     private fun parseIsoParaMillis(isoString: String): Long {
-        if (isoString.isBlank()) return System.currentTimeMillis()
-        return try {
-            val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("UTC")
-            }
-            format.parse(isoString)?.time ?: System.currentTimeMillis()
-        } catch (_: Exception) {
-            System.currentTimeMillis()
+        if (isoString.isBlank()) return 0L
+        val formatos = listOf(
+            SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") },
+            SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") },
+            SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+        )
+        for (fmt in formatos) {
+            try {
+                val parsed = fmt.parse(isoString)
+                if (parsed != null) return parsed.time
+            } catch (_: Exception) {}
         }
+        return 0L
     }
 
     private fun carregarNotificacoesDemonstracao() {
         progressBar.visibility = View.GONE
-        val listaDemo = listOf(
+        notificacoesDispositivo = mutableListOf(
             Notificacao(
-                id = "demo_1",
-                titulo = "Dispositivo Conectado",
-                mensagem = "Dispositivo C.A.S.A. pareado e sincronizado com sucesso.",
-                data = System.currentTimeMillis() - 60_000,
+                id = "demo_bat",
+                titulo = "Pouca bateria em Dispositivo C.A.S.A. (20%)",
+                mensagem = "A carga está baixa. Recomendamos recarregar o aparelho em breve.",
+                data = System.currentTimeMillis() - 120_000,
                 lida = false,
-                tipo = "dispositivo",
-                nivelBateria = 95
+                tipo = Notificacao.TIPO_BATERIA_BAIXA,
+                nivelBateria = 20,
+                severidade = Notificacao.SEVERIDADE_AVISO,
+                persistente = true
             ),
             Notificacao(
-                id = "demo_2",
-                titulo = "Novo acionamento: Água",
-                mensagem = "Categoria: Geral • Origem: Dispositivo C.A.S.A.",
-                data = System.currentTimeMillis() - 300_000,
+                id = "demo_disp",
+                titulo = "Dispositivo C.A.S.A. conectado",
+                mensagem = "Operacional (Online) • Bateria: 95%",
+                data = System.currentTimeMillis() - 600_000,
                 lida = true,
-                tipo = "interacao"
-            ),
-            Notificacao(
-                id = "demo_3",
-                titulo = "Sincronização de Mídias",
-                mensagem = "Imagens e áudios locais sincronizados com o armazenamento interno.",
-                data = System.currentTimeMillis() - 3_600_000,
-                lida = true,
-                tipo = "info"
+                tipo = Notificacao.TIPO_DISPOSITIVO,
+                nivelBateria = 95,
+                severidade = Notificacao.SEVERIDADE_SUCESSO,
+                persistente = true
             )
         )
-        adapter.atualizarLista(listaDemo)
-        layoutSemNotificacoes.visibility = View.GONE
-        rvNotificacoes.visibility = View.VISIBLE
+        resumoAtividadeHoje = Notificacao(
+            id = "demo_resumo",
+            titulo = "Atividade hoje: 6 acionamentos",
+            mensagem = "Último: Água (Geral) • Toque para abrir o Histórico completo.",
+            data = System.currentTimeMillis() - 300_000,
+            lida = true,
+            tipo = Notificacao.TIPO_RESUMO_ATIVIDADE,
+            severidade = Notificacao.SEVERIDADE_INFO,
+            persistente = true
+        )
+        consolidarEAtualizarLista()
     }
 }

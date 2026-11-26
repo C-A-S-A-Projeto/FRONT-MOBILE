@@ -32,25 +32,31 @@ class DesempehoService(
         timeZone = TimeZone.getTimeZone("UTC")
     }
 
-    suspend fun carregarMetricas(userId: String, diasHistorico: Int = 7): MetricasDesempenho {
-        return try {
-            val snap = firestore.collection("usuarios")
-                .document(userId)
-                .collection("acionamentos")
+    suspend fun carregarAcionamentosBrutos(userId: String): List<Acionamento> {
+        val snap = firestore.collection("usuarios")
+            .document(userId)
+            .collection("acionamentos")
+            .get()
+            .await()
+
+        return if (!snap.isEmpty) {
+            snap.documents.mapNotNull { doc ->
+                doc.toObject(Acionamento::class.java)?.apply { id = doc.id }
+            }
+        } else {
+            val snapRoot = firestore.collection("acionamentos")
+                .whereEqualTo("owner_uid", userId)
                 .get()
                 .await()
-
-            val acionamentos = if (!snap.isEmpty) {
-                snap.documents.mapNotNull { it.toObject(Acionamento::class.java) }
-            } else {
-                // Tenta consultar acionamentos na coleção raiz
-                val snapRoot = firestore.collection("acionamentos")
-                    .whereEqualTo("owner_uid", userId)
-                    .get()
-                    .await()
-                snapRoot.documents.mapNotNull { it.toObject(Acionamento::class.java) }
+            snapRoot.documents.mapNotNull { doc ->
+                doc.toObject(Acionamento::class.java)?.apply { id = doc.id }
             }
+        }
+    }
 
+    suspend fun carregarMetricas(userId: String, diasHistorico: Int = 7): MetricasDesempenho {
+        return try {
+            val acionamentos = carregarAcionamentosBrutos(userId)
             processarAcionamentos(acionamentos, diasHistorico)
         } catch (e: Exception) {
             processarAcionamentos(emptyList(), diasHistorico)

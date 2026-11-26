@@ -148,19 +148,14 @@ class DispositivoService(
             triggerService.dispararFlagMac(mac)
 
             // 7. Notificação no Firestore
-            try {
-                val notif = hashMapOf(
-                    "tipo" to "pareamento",
-                    "titulo" to "Dispositivo Conectado",
-                    "mensagem" to "$nomeFinal pareado com sucesso.",
-                    "criada_em" to agora,
-                    "lida" to false
-                )
-                firestore.collection("usuarios").document(userId)
-                    .collection("notificacoes")
-                    .add(notif)
-                    .await()
-            } catch (_: Exception) {}
+            registrarNotificacao(
+                userId = userId,
+                tipo = "pareamento",
+                titulo = "Dispositivo Conectado",
+                mensagem = "$nomeFinal pareado com sucesso.",
+                dispositivoId = mac,
+                agoraIso = agora
+            )
 
             val dispCriado = refDisp.get().await().toObject(DadosDispositivo::class.java)
                 ?: DadosDispositivo(mac = mac, nome = nomeFinal, owner_uid = userId)
@@ -287,6 +282,21 @@ class DispositivoService(
             // Dispara a flag no nó do MAC do aparelho conforme contrato C.3
             triggerService.dispararFlagMac(macLimpo)
 
+            com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid?.let { uid ->
+                val principal = redes.firstOrNull()?.ssid?.trim().orEmpty()
+                registrarNotificacao(
+                    userId = uid,
+                    tipo = "wifi_pendente",
+                    titulo = "Redes Wi-Fi atualizadas",
+                    mensagem = if (principal.isNotBlank()) {
+                        "Configuração enviada (${redes.size} rede(s), principal: $principal). Será aplicada na próxima conexão."
+                    } else {
+                        "Configuração de Wi-Fi enviada ao dispositivo."
+                    },
+                    dispositivoId = macLimpo
+                )
+            }
+
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
@@ -373,6 +383,14 @@ class DispositivoService(
                 triggerService.removerNoControleMac(macLimpo)
             } catch (_: Exception) {}
 
+            registrarNotificacao(
+                userId = userId,
+                tipo = "desvinculacao",
+                titulo = "Dispositivo desvinculado",
+                mensagem = "O aparelho ($macLimpo) foi removido da sua conta.",
+                dispositivoId = macLimpo
+            )
+
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
@@ -398,9 +416,50 @@ class DispositivoService(
                 }
                 count++
             }
+            if (count > 0) {
+                registrarNotificacao(
+                    userId = userId,
+                    tipo = "sincronizacao",
+                    titulo = "Sincronização enviada",
+                    mensagem = "Atualização de botões e categorias enviada para $count dispositivo(s)."
+                )
+            }
+
             Result.success(count)
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    private suspend fun registrarNotificacao(
+        userId: String,
+        tipo: String,
+        titulo: String,
+        mensagem: String,
+        dispositivoId: String = "",
+        agoraIso: String? = null
+    ) {
+        try {
+            val timestampIso = agoraIso ?: SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }.format(Date())
+
+            val notif = hashMapOf<String, Any>(
+                "tipo" to tipo,
+                "titulo" to titulo,
+                "mensagem" to mensagem,
+                "criada_em" to timestampIso,
+                "data" to System.currentTimeMillis(),
+                "lida" to false
+            )
+            if (dispositivoId.isNotBlank()) {
+                notif["dispositivoId"] = dispositivoId
+            }
+
+            firestore.collection("usuarios").document(userId)
+                .collection("notificacoes")
+                .add(notif)
+                .await()
+        } catch (_: Exception) {}
     }
 }
